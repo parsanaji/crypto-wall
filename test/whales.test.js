@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { formatPrice } from '../src/format.js';
 import {
+  POP_CARD_GAP,
+  POP_CARD_INSET,
+  POP_DOT_MAX_PX,
+  POP_DOT_PX,
+  POP_HIT_MIN_PX,
+  POP_HIT_SLACK_PX,
   POP_MAX_PX,
   POP_MIN_PX,
   POP_SETTLE_MS,
@@ -10,8 +17,13 @@ import {
   createWhalePops,
   createWhaleTracker,
   hiddenPopLabels,
+  hoveredPop,
+  placePopCard,
+  popCard,
+  popMeetsBox,
   popDiameter,
   popLabelSide,
+  settledDiameter,
 } from '../src/whales.js';
 
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} is not ${expected}`);
@@ -32,6 +44,11 @@ test('the design numbers', () => {
   assert.equal(POP_SETTLE_MS, 8000);
   assert.equal(POP_MIN_PX, 18);
   assert.equal(POP_MAX_PX, 64);
+  assert.equal(POP_DOT_PX, 8);
+  assert.equal(POP_DOT_MAX_PX, 14);
+  assert.equal(POP_HIT_MIN_PX, 14);
+  assert.ok(POP_HIT_SLACK_PX > 0 && POP_HIT_SLACK_PX <= 4);
+  assert.ok(POP_CARD_GAP >= 8 && POP_CARD_INSET >= 4);
 });
 
 test('one trade at or over the minimum pops at once; under it, nothing', () => {
@@ -42,7 +59,59 @@ test('one trade at or over the minimum pops at once; under it, nothing', () => {
   const { key, ...rest } = pop;
   assert.equal(typeof key, 'string');
   near(rest.usd, 100000);
-  assert.deepEqual({ ...rest, usd: 0 }, { coin: 'BTC-USD', side: 'sell', usd: 0, price: 50000, time: 2000, fresh: true });
+  near(rest.amount, 2);
+  near(rest.average, 50000);
+  assert.deepEqual(
+    { ...rest, usd: 0, amount: 0, average: 0 },
+    {
+      coin: 'BTC-USD',
+      side: 'sell',
+      usd: 0,
+      price: 50000,
+      time: 2000,
+      amount: 0,
+      fills: 1,
+      average: 0,
+      low: 50000,
+      high: 50000,
+      firstTime: 2000,
+      fresh: true,
+    },
+  );
+});
+
+// What the hover card tells: the order's coin amount, its fills, the average and the range it swept.
+test('a pop carries the order\'s full facts: amount, fills, average, lowest and highest fill, first time', () => {
+  const whales = createWhaleTracker({ minUsd: 80000 });
+  // 0.5 + 0.4 + 0.3 coins at 100,000, 99,800 and 100,200.
+  assert.equal(whales.push({ ...trade({ usd: 50000, price: 100000, time: 5000, taker: 'a' }), size: 0.5 }), null);
+  const pop = whales.push({ ...trade({ usd: 0, price: 99800, time: 5004, taker: 'a' }), size: 0.4 });
+  assert.equal(pop.fresh, true);
+  near(pop.usd, 50000 + 39920);
+  near(pop.amount, 0.9);
+  assert.equal(pop.fills, 2);
+  near(pop.average, (50000 + 39920) / 0.9);
+  assert.equal(pop.low, 99800);
+  assert.equal(pop.high, 100000);
+  assert.equal(pop.firstTime, 5000);
+  assert.equal(pop.price, 99800); // still the newest fill's price and time
+  assert.equal(pop.time, 5004);
+  const update = whales.push({ ...trade({ usd: 0, price: 100200, time: 5009, taker: 'a' }), size: 0.3 });
+  assert.equal(update.fresh, false);
+  near(update.amount, 1.2);
+  assert.equal(update.fills, 3);
+  near(update.usd, 50000 + 39920 + 30060);
+  near(update.average, update.usd / 1.2);
+  assert.equal(update.low, 99800);
+  assert.equal(update.high, 100200);
+  assert.equal(update.firstTime, 5000);
+  assert.equal(update.time, 5009);
+  // The log holds the same facts.
+  const [logged] = whales.pops('BTC-USD');
+  assert.equal(logged.fills, 3);
+  near(logged.amount, 1.2);
+  assert.equal(logged.high, 100200);
+  assert.equal(whales.all()['BTC-USD'][0].firstTime, 5000);
 });
 
 test('fills of one taker add up: the pop comes when the total first reaches the minimum, then updates', () => {
@@ -198,6 +267,20 @@ test('a circle is 18 px at the minimum and 64 px at ten times it, on a square-ro
   assert.equal(popDiameter(500000, 0), 18);
 });
 
+// A settled bubble keeps a little of its size, so a five-million order still looks bigger than a
+// hundred-thousand one: 8 px at the minimum, 14 px at ten times it, on the same square-root scale.
+test('a settled bubble is 8 px at the minimum and 14 px at ten times it', () => {
+  assert.equal(settledDiameter(100000, 100000), 8);
+  assert.equal(settledDiameter(1000000, 100000), 14);
+  near(settledDiameter(400000, 100000), 8 + 6 / (Math.sqrt(10) - 1));
+  assert.equal(settledDiameter(50000000, 100000), 14);
+  assert.equal(settledDiameter(50000, 100000), 8);
+  assert.equal(settledDiameter(Number.NaN, 100000), 8);
+  assert.equal(settledDiameter(500000, 0), 8);
+  // Always smaller than the fresh circle of the same order.
+  for (const usd of [100000, 300000, 1000000]) assert.ok(settledDiameter(usd, 100000) < popDiameter(usd, 100000));
+});
+
 test('a pop belongs to the last bar that starts at or before its time', () => {
   const bars = [{ time: 100 }, { time: 160 }, { time: 220 }];
   assert.equal(barIndexAtTime(bars, 99999), -1); // before the first bar: not in view
@@ -335,4 +418,171 @@ test('pops not in a drawn bar are left out; an empty or broken list hides nothin
   assert.equal(hiddenPopLabels([]).size, 0);
   assert.equal(hiddenPopLabels(null).size, 0);
   assert.equal(hiddenPopLabels([null, placed('a', 1, 1)]).size, 0);
+});
+
+// ---- Hover: which bubble the pointer is on. Bubbles are { key, x, y, radius } in pane pixels.
+const bubble = (key, x, y, radius) => ({ key, x, y, radius });
+
+test('the pointer inside a bubble hovers it; outside every bubble, none', () => {
+  const list = [bubble('a', 100, 100, 30), bubble('b', 300, 100, 20)];
+  assert.equal(hoveredPop({ x: 120, y: 110 }, list), 'a');
+  assert.equal(hoveredPop({ x: 300, y: 119 }, list), 'b'); // 19 px from the centre, radius 20
+  assert.equal(hoveredPop({ x: 300, y: 120 }, list), 'b'); // on the edge counts
+  assert.equal(hoveredPop({ x: 300, y: 121 }, list), null);
+  assert.equal(hoveredPop({ x: 200, y: 100 }, list), null);
+});
+
+test('a small bubble is hit within 14 px of its centre, however small it is drawn', () => {
+  const list = [bubble('dot', 100, 100, 4)];
+  assert.equal(hoveredPop({ x: 114, y: 100 }, list), 'dot');
+  assert.equal(hoveredPop({ x: 110, y: 110 }, list), null); // 14.1 px away
+  assert.equal(hoveredPop({ x: 115, y: 100 }, list), null);
+});
+
+test('several in reach: the nearest centre wins; a tie goes to the later one (drawn on top)', () => {
+  const big = bubble('big', 100, 100, 32);
+  const dot = bubble('dot', 110, 100, 4);
+  assert.equal(hoveredPop({ x: 110, y: 100 }, [big, dot]), 'dot'); // right on the dot
+  assert.equal(hoveredPop({ x: 96, y: 100 }, [big, dot]), 'big');
+  assert.equal(hoveredPop({ x: 105, y: 100 }, [big, dot]), 'dot'); // a tie: the later one
+  assert.equal(hoveredPop({ x: 105, y: 100 }, [dot, big]), 'big');
+});
+
+// The hovered one lets go only a little past its edge, so a pointer resting on the edge (or a
+// bubble that moves by a fraction of a pixel under it) never flickers in and out.
+test('the hovered bubble keeps the hover up to 2 px past its edge', () => {
+  const list = [bubble('a', 100, 100, 20)];
+  assert.equal(hoveredPop({ x: 121, y: 100 }, list), null);
+  assert.equal(hoveredPop({ x: 121, y: 100 }, list, 'a'), 'a');
+  assert.equal(hoveredPop({ x: 100 + 20 + POP_HIT_SLACK_PX, y: 100 }, list, 'a'), 'a');
+  assert.equal(hoveredPop({ x: 100 + 20 + POP_HIT_SLACK_PX + 0.5, y: 100 }, list, 'a'), null);
+  // A nearer bubble still takes it over.
+  const two = [bubble('a', 100, 100, 20), bubble('b', 140, 100, 20)];
+  assert.equal(hoveredPop({ x: 121, y: 100 }, two, 'a'), 'b');
+});
+
+test('no pointer, no bubbles or broken entries: no hover', () => {
+  assert.equal(hoveredPop(null, [bubble('a', 0, 0, 10)]), null);
+  assert.equal(hoveredPop({ x: Number.NaN, y: 0 }, [bubble('a', 0, 0, 10)]), null);
+  assert.equal(hoveredPop({ x: 0, y: 0 }, []), null);
+  assert.equal(hoveredPop({ x: 0, y: 0 }, null), null);
+  assert.equal(hoveredPop({ x: 0, y: 0 }, [null, bubble('a', Number.NaN, 0, 10), { key: 'b' }]), null);
+});
+
+// ---- The card's place: beside the bubble, inside the plot, never over the bubble.
+const card = (more) => placePopCard({ x: 300, y: 200, radius: 20, width: 180, height: 120, paneWidth: 1000, paneHeight: 600, ...more });
+
+test('the card goes right of the bubble, centred on it, when there is room', () => {
+  assert.deepEqual(card(), { left: 300 + 20 + POP_CARD_GAP, top: 140, side: 'right' });
+});
+
+test('near the right edge the card goes left of the bubble', () => {
+  const at = card({ x: 850 });
+  assert.equal(at.side, 'left');
+  assert.equal(at.left, 850 - 20 - POP_CARD_GAP - 180);
+  // Exactly fits on the right: stays right.
+  const fits = card({ x: 1000 - POP_CARD_INSET - 180 - POP_CARD_GAP - 20 });
+  assert.equal(fits.side, 'right');
+});
+
+test('near the top or the bottom the card shifts to stay inside, still beside the bubble', () => {
+  assert.equal(card({ y: 10 }).top, POP_CARD_INSET);
+  assert.equal(card({ y: 595 }).top, 600 - POP_CARD_INSET - 120);
+  assert.equal(card({ y: 10 }).left, 300 + 20 + POP_CARD_GAP);
+});
+
+test('never over the bubble: the card\'s box keeps clear of the bubble on either side', () => {
+  for (const x of [30, 200, 500, 820, 990]) {
+    const at = card({ x });
+    const clear = at.left >= x + 20 || at.left + 180 <= x - 20;
+    assert.ok(clear, `x ${x}: ${JSON.stringify(at)}`);
+    assert.ok(at.left >= POP_CARD_INSET && at.left + 180 <= 1000 - POP_CARD_INSET, `x ${x} inside`);
+  }
+});
+
+test('a plot too narrow for either side: the roomier side, kept inside the plot', () => {
+  const at = placePopCard({ x: 140, y: 100, radius: 20, width: 180, height: 80, paneWidth: 260, paneHeight: 300 });
+  assert.equal(at.side, 'left');
+  assert.equal(at.left, POP_CARD_INSET);
+  const tall = placePopCard({ x: 100, y: 50, radius: 10, width: 100, height: 400, paneWidth: 600, paneHeight: 300 });
+  assert.equal(tall.top, POP_CARD_INSET); // taller than the plot: from the top
+  assert.equal(placePopCard({ x: Number.NaN, y: 0, radius: 1, width: 1, height: 1, paneWidth: 9, paneHeight: 9 }), null);
+});
+
+// ---- The card's text.
+const order = (more = {}) => ({
+  key: 'k',
+  coin: 'BTC-USD',
+  side: 'buy',
+  usd: 1243512.4,
+  price: 97431.8,
+  time: new Date(2026, 11, 5, 14, 2, 11, 300).getTime(),
+  amount: 12.76543,
+  fills: 14,
+  average: 97412.33,
+  low: 97400.1,
+  high: 97431.8,
+  firstTime: new Date(2026, 11, 5, 14, 2, 11, 200).getTime(),
+  ...more,
+});
+const NOW = new Date(2026, 11, 5, 14, 2, 30).getTime();
+
+test('the card says exactly what the order was', () => {
+  assert.deepEqual(popCard(order(), { symbol: 'BTC', now: NOW }), {
+    side: 'buy',
+    sideText: 'Buy',
+    usd: '$1,243,512',
+    amount: '12.7654 BTC',
+    priceLabel: 'Avg price',
+    price: '$97,412.33',
+    swept: '14 fills · $97,400.10 to $97,431.80',
+    time: '14:02:11',
+    note: 'Market buy on Coinbase',
+  });
+});
+
+test('one fill: its price, no range; a sell says so', () => {
+  const text = popCard(
+    order({ side: 'sell', fills: 1, low: 97400.1, high: 97400.1, average: 97400.1, amount: 1.2 }),
+    { symbol: 'BTC', now: NOW },
+  );
+  assert.equal(text.sideText, 'Sell');
+  assert.equal(text.priceLabel, 'Price');
+  assert.equal(text.price, formatPrice(97400.1));
+  assert.equal(text.swept, null);
+  assert.equal(text.note, 'Market sell on Coinbase');
+});
+
+test('several fills at one price: no range, the count and "one price"', () => {
+  const text = popCard(order({ fills: 3, low: 97400.1, high: 97400.104 }), { symbol: 'BTC', now: NOW });
+  assert.equal(text.swept, '3 fills · one price');
+  assert.equal(text.priceLabel, 'Avg price');
+});
+
+test('the date shows when the order was not today; the symbol falls back to the id\'s first part', () => {
+  const yesterday = new Date(2026, 11, 4, 23, 59, 58).getTime();
+  const text = popCard(order({ coin: 'SOL-USD', firstTime: yesterday, time: yesterday, amount: 1204.5321, average: 141.2 }), { now: NOW });
+  assert.equal(text.time, 'Dec 4, 23:59:58');
+  assert.equal(text.amount, '1,204.53 SOL');
+});
+
+test('the time is the order\'s first fill', () => {
+  const text = popCard(order({ firstTime: new Date(2026, 11, 5, 14, 2, 9).getTime() }), { symbol: 'BTC', now: NOW });
+  assert.equal(text.time, '14:02:09');
+});
+
+// ---- The chart's hover price tag sits over the price axis and can overhang the plot: a hovered
+// bubble at the newest bar can reach under it.
+test('a bubble meets a box when its circle (plus a small margin) touches it', () => {
+  const box = { left: 100, top: 40, right: 180, bottom: 60 };
+  assert.equal(popMeetsBox({ x: 80, y: 50, radius: 15 }, box), false); // 80 + 15 + 3 = 98
+  assert.equal(popMeetsBox({ x: 84, y: 50, radius: 15 }, box), true); // 84 + 18 = 102
+  assert.equal(popMeetsBox({ x: 84, y: 50, radius: 15 }, box, 0), false); // 99 without the margin
+  assert.equal(popMeetsBox({ x: 140, y: 90, radius: 10 }, box), false); // 30 below, 13 reach
+  assert.equal(popMeetsBox({ x: 140, y: 72, radius: 10 }, box), true); // 12 below
+  // Near a corner the distance is to the corner.
+  assert.equal(popMeetsBox({ x: 90, y: 30, radius: 10 }, box), false); // 14.1 px from (100, 40)
+  assert.equal(popMeetsBox({ x: 92, y: 32, radius: 10 }, box), true); // 11.3 px
+  assert.equal(popMeetsBox({ x: Number.NaN, y: 0, radius: 1 }, box), false);
+  assert.equal(popMeetsBox(null, box), false);
 });

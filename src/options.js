@@ -12,6 +12,9 @@ export const WHALE_MIN_USD = Object.freeze([25000, 50000, 100000, 250000, 500000
 export const ROTATE_SECONDS = Object.freeze([15, 30, 60, 120]);
 // The stacked rows' trend line: off, or the time it shows (sparkline.js says what each draws).
 export const TREND_LINE_WINDOWS = Object.freeze(['off', '1h', '4h', '24h', '7d', '30d']);
+// Where the solo chart's newest bar sits: at the plot's right edge, at two thirds of its width, or
+// in the middle (zoom.js says how many bars each draws and how much empty plot follows).
+export const NEWEST_BAR_PLACES = Object.freeze(['right', 'two-thirds', 'middle']);
 
 export const DEFAULT_OPTIONS = Object.freeze({
   bigMove: true,
@@ -29,6 +32,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   tabPrice: true,
   holdingsShown: true,
   trendLine: '24h',
+  newestBar: 'right',
 });
 
 // The values each option may take. The panel builds its chip groups from these lists, so a value
@@ -49,6 +53,7 @@ export const OPTION_VALUES = Object.freeze({
   tabPrice: BOOLEAN,
   holdingsShown: BOOLEAN,
   trendLine: TREND_LINE_WINDOWS,
+  newestBar: NEWEST_BAR_PLACES,
 });
 
 // Own keys only, so '__proto__' or 'toString' are not options.

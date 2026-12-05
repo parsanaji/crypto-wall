@@ -286,6 +286,20 @@ test('the solo chart chips still work as before', () => {
   assert.deepEqual(calls.chart, [['interval', '5m']]);
 });
 
+test('the solo zoom readout says the time the drawn bars cover, with the newest bar at its place', () => {
+  const { wall, view } = setup();
+  view.setSolo('BTC-USD');
+  const readout = find(find(wall, 'chart'), 'chip-zoom-span');
+  const controls = { mode: 'line', interval: '1m', source: 'coinbase', binanceEnabled: true, zoom: 1 };
+  view.renderChartControls({ ...controls, newestBar: 'middle' });
+  assert.equal(readout.textContent, '1.5h'); // 90 of the level's 180 bars
+  assert.equal(readout.getAttribute('aria-label'), 'Showing the last 1.5h. Show the whole view');
+  view.renderChartControls({ ...controls, newestBar: 'two-thirds' });
+  assert.equal(readout.textContent, '2h');
+  view.renderChartControls(controls); // no place given: the right edge
+  assert.equal(readout.textContent, '3h');
+});
+
 // styles.css sizes a wall with exactly one row (not solo) by this: its stats lines take the solo
 // proportions next to the bigger price.
 test('the wall says how many rows it has', () => {

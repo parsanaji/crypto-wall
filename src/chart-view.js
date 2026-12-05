@@ -2,8 +2,9 @@
 // index.html loads as window.LightweightCharts. It touches only the inside of its container: one div
 // of its own, with the hover dot and tag inside, removed again by destroy(). A hand-built glass
 // canvas can replace this file by implementing the same calls: setMode, setBars, updateLast,
-// setTrend, setDim, destroy. The hover readout is drawn in here too, from the library's crosshair
-// events plus setBars and updateLast, so a replacement renderer must draw it as well.
+// setTrend, setDim, destroy, and setRightOffset for the newest bar's place. The hover readout is
+// drawn in here too, from the library's crosshair events plus setBars and updateLast, so a
+// replacement renderer must draw it as well.
 //
 // On the line the readout rides the line: the dot sits at the pointer's own x, on the straight
 // segment the library draws between the two bars around it, the tag reads the price at that point
@@ -24,8 +25,23 @@
 // hold a time the bars do not, so both charts keep the same scales; they paint under the price line
 // or the candles. Two pops in one bar show only the newest one's amount.
 //
+// A whale pop under the pointer is hovered (slice 9b): the hit test runs here, from the pointer
+// position the crosshair events report (whales.js hoveredPop), so the bubbles never take the pointer
+// and the chart's own hover readout and double-click work under them as before. The hovered bubble
+// lifts (is-hovered) and one card for the whole chart (made the first time a bubble is hovered) says
+// what the order was, beside it and inside the plot (whales.js popCard, placePopCard), updated in
+// place while the order still grows. Leaving the pane, or moving off the bubble, ends it.
+//
 // A new size of either chart (a window resize, a phone turned) fits its bars to the new width again
 // at once; the library would otherwise keep the bar spacing until the next bar.
+//
+// The newest bar's place (option newestBar, set by the controller through setRightOffset): the
+// library's own timeScale rightOffset, the same on both charts, leaves that many bar widths of empty
+// plot after the newest bar. fitContent fits the bars and that space to the width together, and the
+// library keeps the space when a bar is appended (shiftVisibleRangeOnNewBar), so the newest bar
+// stays at its place with no correction of ours, through new bars, a resize, a mode swap and every
+// redraw. The overlays and the hover readout need nothing of their own: right of the newest bar the
+// readout stays on it, and a double-click there still asks for that height's price.
 //
 // The div is is-blank while nothing is drawn, and while the controller says the history is loading
 // (setLoading) for a chart not drawn yet, so styles.css fades the first whole drawing in (and the
@@ -41,7 +57,20 @@ import { placeAlertTags, roundAlertPrice } from './alerts.js';
 import { formatClock, formatPrice, formatUsdShort } from './format.js';
 import { barIndexAt, hoverMask, indexOfTime, pointOnLine, screenKey, segmentAround } from './hover.js';
 import { highLowMarks, placeTag } from './marks.js';
-import { POP_SETTLE_MS, barIndexAtTime, hiddenPopLabels, popDiameter, popLabelSide } from './whales.js';
+import {
+  POP_DOT_LIFT,
+  POP_LIFT,
+  POP_SETTLE_MS,
+  barIndexAtTime,
+  hiddenPopLabels,
+  hoveredPop,
+  placePopCard,
+  popCard,
+  popDiameter,
+  popMeetsBox,
+  popLabelSide,
+  settledDiameter,
+} from './whales.js';
 
 export const TREND_COLORS = Object.freeze({ up: '#34D399', down: '#F87171', flat: '#8E949E' });
 
@@ -160,6 +189,7 @@ export function createChartView(
     onAlertRequest = null,
     onAlertRemove = null,
     onAlertFocusGone = null,
+    symbol = null, // the coin's symbol, for the whale card's amount (`12.7431 BTC`)
   } = {},
 ) {
   // is-blank while nothing is drawn (fewer than DRAWN_BARS bars): styles.css hides the div then, so
@@ -229,11 +259,18 @@ export function createChartView(
   let shown = false; // the readout is on (is-hovering)
   let frame = null; // the animation frame that will place the readout, once asked for
   const hoverStyles = new Map(); // the --hover-* values last written, so an unchanged one is not written again
+  let rightOffset = 0; // the empty bar widths after the newest bar, as both charts have it
   let highLow = false;
   let marks = null; // { high, low } tags, made the first time the marks are turned on
   let averages = null; // { fast, slow } series and the points they hold, while the averages are on
   const pops = new Map(); // pop key -> its element and state, kept across setPops calls
   let popMin = 0; // the whale minimum the circles are sized from
+  let popPointer = null; // the pointer in the pane ({ x, y }) for the bubbles' hit test, null when out
+  let hoveredKey = null; // the hovered pop's key
+  let card = null; // the whale card, made the first time a bubble is hovered
+  let readoutY = null; // the hover readout's y while it shows, for the tag a hovered bubble may meet
+  let tagBox = null; // the hover tag's measured { width, height }, null until measured for its text
+  let tagCovered = false; // is-tag-covered: a hovered bubble reaches the hover tag, which hides
   const alertTags = new Map(); // alert id -> its line, its tag and their state, kept across setAlerts calls
 
   const toPoint = (bar) => (mode === 'candles' ? candle(bar) : linePoint(bar));
@@ -292,6 +329,8 @@ export function createChartView(
   function hide() {
     if (shown) canvas.classList.remove('is-hovering');
     shown = false;
+    readoutY = null;
+    syncTagCover();
   }
 
   // Forgets the pointer: the readout waits for the next real move.
@@ -308,7 +347,9 @@ export function createChartView(
 
   function onFrame() {
     frame = null;
-    if (!destroyed) place();
+    if (destroyed) return;
+    place();
+    updatePopHover();
   }
 
   function writeHover(name, value) {
@@ -360,11 +401,40 @@ export function createChartView(
     writeHover('--hover-scale-w', `${chart.priceScale('right').width()}px`);
     writeHover('--hover-mask', hoverMask({ edgeX: point.edgeX, paneWidth: width, paneHeight: height }));
     const text = formatPrice(point.price);
-    if (tag.textContent !== text) tag.textContent = text;
+    if (tag.textContent !== text) {
+      tag.textContent = text;
+      tagBox = null;
+    }
+    readoutY = point.y;
+    syncTagCover();
     if (shown) return;
     void canvas.offsetWidth; // flush the new position first: the first placement never glides
     canvas.classList.add('is-hovering');
     shown = true;
+  }
+
+  // A hovered bubble at the newest bar can reach under the hover price tag (over the price axis,
+  // overhanging the plot when it is wider than the axis). Then the tag hides while the bubble is
+  // hovered, since the card gives the order's price; the dot and the dim stay. The tag is measured
+  // only then, once per text.
+  function syncTagCover() {
+    let covered = false;
+    const entry = hoveredKey === null ? undefined : pops.get(hoveredKey);
+    if (readoutY !== null && entry !== undefined && entry.at !== null && !destroyed) {
+      const pane = chart.paneSize();
+      const radius = entry.at.radius * (entry.at.settled ? POP_DOT_LIFT : POP_LIFT);
+      // Only a bubble within 40 px of the axis can reach the tag (it overhangs the plot by less).
+      if (entry.at.x + radius + 40 >= pane.width) {
+        if (tagBox === null) tagBox = { width: tag.offsetWidth, height: tag.offsetHeight };
+        const scaleWidth = chart.priceScale('right').width();
+        const left = pane.width + scaleWidth - Math.max(scaleWidth, tagBox.width);
+        const box = { left, right: pane.width + scaleWidth, top: readoutY - tagBox.height / 2, bottom: readoutY + tagBox.height / 2 };
+        covered = popMeetsBox({ x: entry.at.x, y: entry.at.y, radius }, box);
+      }
+    }
+    if (covered === tagCovered) return;
+    tagCovered = covered;
+    canvas.classList.toggle('is-tag-covered', covered);
   }
 
   // ---- Overlays. Each element sits after the library's element and before the hover dot, so the
@@ -435,7 +505,12 @@ export function createChartView(
 
   // Whale pops: one element per pop key, a circle and its amount. It pops in once, when made (CSS,
   // is-new), and settles POP_SETTLE_MS after the pop's own time (is-settled), so a pop older than
-  // that when it is first shown starts settled.
+  // that when it is first shown starts settled. A settled bubble is smaller, so the hover's reach is
+  // worked out again then.
+  function settle(entry) {
+    entry.node.classList.add('is-settled');
+  }
+
   function scheduleSettle(entry) {
     if (entry.timer !== null) clearTimer(entry.timer);
     entry.timer = null;
@@ -443,12 +518,13 @@ export function createChartView(
     // runs apart from it) must not keep a pop fresh for longer.
     const left = Math.min(POP_SETTLE_MS, POP_SETTLE_MS - (now() - entry.pop.time));
     if (left <= 0) {
-      entry.node.classList.add('is-settled');
+      settle(entry);
       return;
     }
     entry.timer = setTimer(() => {
       entry.timer = null;
-      entry.node.classList.add('is-settled');
+      settle(entry);
+      placePops();
     }, left);
   }
 
@@ -462,16 +538,18 @@ export function createChartView(
     }
   }
 
+  // Hidden from screen readers, as the card is: both are for the pointer.
   function makePop(pop) {
     const node = doc.createElement('div');
     node.className = 'chart-pop';
     node.dataset.key = pop.key;
+    node.setAttribute('aria-hidden', 'true');
     const circle = doc.createElement('span');
     circle.className = 'chart-pop-circle';
     const label = doc.createElement('span');
     label.className = 'chart-pop-label';
     node.append(circle, label);
-    const entry = { node, label, styles: new Map(), pop, labelWidth: 0, timer: null };
+    const entry = { node, label, styles: new Map(), pop, labelWidth: 0, timer: null, at: null };
     writePop(entry, pop);
     if (now() - pop.time < POP_SETTLE_MS) node.classList.add('is-new');
     scheduleSettle(entry);
@@ -486,13 +564,17 @@ export function createChartView(
   }
 
   // Each pop at the bar that holds its time and at its price. One whose bar has left the view, or
-  // whose price is outside the pane, is hidden (not removed, so it comes back as it was).
+  // whose price is outside the pane, is hidden (not removed, so it comes back as it was). Each shown
+  // one's centre and drawn radius are kept for the hover, which is worked out again here: a bubble
+  // can move under a still pointer.
   function placePops() {
-    if (pops.size === 0 || series === null) return;
-    const pane = chart.paneSize();
+    if (destroyed) return;
+    const pane = series === null ? null : chart.paneSize();
     const timeScale = chart.timeScale();
     const placed = []; // the shown pops, for the one-amount-per-bar rule
     for (const entry of pops.values()) {
+      entry.at = null;
+      if (pane === null) continue;
       const index = barIndexAtTime(bars, entry.pop.time);
       const x = index === -1 ? null : timeScale.logicalToCoordinate(index);
       const y = series.priceToCoordinate(entry.pop.price);
@@ -501,17 +583,139 @@ export function createChartView(
       entry.node.classList.toggle('is-off', !inside);
       if (!inside) continue;
       const diameter = popDiameter(entry.pop.usd, popMin);
+      const dot = settledDiameter(entry.pop.usd, popMin);
+      const settled = entry.node.classList.contains('is-settled');
       writeStyle(entry, '--pop-x', px(x));
       writeStyle(entry, '--pop-y', px(y));
       writeStyle(entry, '--pop-size', px(diameter));
+      writeStyle(entry, '--pop-dot', px(dot));
+      entry.at = { x, y, radius: (settled ? dot : diameter) / 2, settled };
       if (entry.labelWidth <= 0) entry.labelWidth = entry.label.offsetWidth;
       const side = popLabelSide({ x, diameter, labelWidth: entry.labelWidth, paneWidth: pane.width });
       entry.node.classList.toggle('is-label-left', side === 'left');
-      placed.push({ key: entry.pop.key, bar: index, time: entry.pop.time, settled: entry.node.classList.contains('is-settled') });
+      placed.push({ key: entry.pop.key, bar: index, time: entry.pop.time, settled });
     }
     // In one bar the amounts would lie on top of each other: only the newest pop keeps its own.
     const hidden = hiddenPopLabels(placed);
     for (const entry of pops.values()) entry.node.classList.toggle('is-label-hidden', hidden.has(entry.pop.key));
+    updatePopHover();
+  }
+
+  // The whale card: one element for the chart, a glass card with the side and the exact dollars on
+  // top, then the amount, the price, the range swept (only for several fills) and the time, and one
+  // quiet line saying what it was. Moved by translate only (--card-x, --card-y); is-shown fades it in.
+  function makeCard() {
+    const node = doc.createElement('div');
+    node.className = 'chart-pop-card';
+    node.setAttribute('aria-hidden', 'true');
+    const body = doc.createElement('div');
+    body.className = 'chart-pop-card-body';
+    const span = (className, text = '') => {
+      const element = doc.createElement('span');
+      element.className = className;
+      element.textContent = text;
+      return element;
+    };
+    const head = doc.createElement('div');
+    head.className = 'chart-pop-card-head';
+    const fields = {
+      side: span('chart-pop-card-side'),
+      usd: span('chart-pop-card-usd'),
+      amount: span('chart-pop-card-amount'),
+      priceLabel: span('chart-pop-card-label chart-pop-card-price-label'),
+      price: span('chart-pop-card-price'),
+      swept: span('chart-pop-card-swept'),
+      time: span('chart-pop-card-time'),
+      note: span('chart-pop-card-note'),
+    };
+    head.append(fields.side, fields.usd);
+    const rows = doc.createElement('div');
+    rows.className = 'chart-pop-card-rows';
+    const row = (label, value, className = 'chart-pop-card-row') => {
+      const element = doc.createElement('div');
+      element.className = className;
+      element.append(typeof label === 'string' ? span('chart-pop-card-label', label) : label, value);
+      rows.append(element);
+      return element;
+    };
+    row('Amount', fields.amount);
+    row(fields.priceLabel, fields.price);
+    const sweptRow = row('Swept', fields.swept, 'chart-pop-card-row chart-pop-card-swept-row');
+    row('Time', fields.time);
+    body.append(head, rows, fields.note);
+    node.append(body);
+    addOverlay(node);
+    return { node, fields, sweptRow, styles: new Map(), shown: false, width: 0, height: 0 };
+  }
+
+  // The card for a hovered pop: its text (only what changed is written; new text is measured again),
+  // then its place beside the lifted bubble, then shown.
+  function showCard(entry) {
+    if (card === null) card = makeCard();
+    const text = popCard(entry.pop, { symbol, now: now() });
+    for (const name of ['usd', 'amount', 'priceLabel', 'price', 'time', 'note']) {
+      if (card.fields[name].textContent === text[name]) continue;
+      card.fields[name].textContent = text[name];
+      card.width = 0;
+    }
+    if (card.fields.side.textContent !== text.sideText) {
+      card.fields.side.textContent = text.sideText;
+      card.width = 0;
+    }
+    const swept = text.swept ?? '';
+    if (card.fields.swept.textContent !== swept || card.sweptRow.hidden !== (text.swept === null)) {
+      card.fields.swept.textContent = swept;
+      card.sweptRow.hidden = text.swept === null;
+      card.width = 0;
+    }
+    card.node.dataset.side = text.side;
+    if (card.width <= 0) {
+      card.width = card.node.offsetWidth;
+      card.height = card.node.offsetHeight;
+    }
+    const pane = chart.paneSize();
+    const lift = entry.at.settled ? POP_DOT_LIFT : POP_LIFT;
+    const at = placePopCard({
+      x: entry.at.x,
+      y: entry.at.y,
+      radius: entry.at.radius * lift,
+      width: card.width,
+      height: card.height,
+      paneWidth: pane.width,
+      paneHeight: pane.height,
+    });
+    if (at === null) return hideCard();
+    writeStyle(card, '--card-x', px(at.left));
+    writeStyle(card, '--card-y', px(at.top));
+    card.node.dataset.place = at.side;
+    if (card.shown) return;
+    void card.node.offsetWidth; // the new place first, so the card never glides from the last one
+    card.node.classList.add('is-shown');
+    card.shown = true;
+  }
+
+  function hideCard() {
+    if (card === null || !card.shown) return;
+    card.node.classList.remove('is-shown');
+    card.shown = false;
+  }
+
+  // Which bubble the pointer is on now: it lifts (is-hovered, the last one lets go) and the card
+  // shows its order; none, and the card fades.
+  function updatePopHover() {
+    if (destroyed) return;
+    if (popPointer === null && hoveredKey === null) return;
+    const bubbles = [];
+    for (const entry of pops.values()) if (entry.at !== null) bubbles.push({ key: entry.pop.key, ...entry.at });
+    const next = hoveredPop(popPointer, bubbles, hoveredKey);
+    if (next !== hoveredKey) {
+      pops.get(hoveredKey)?.node.classList.remove('is-hovered');
+      hoveredKey = next;
+      pops.get(hoveredKey)?.node.classList.add('is-hovered');
+    }
+    if (hoveredKey === null) hideCard();
+    else showCard(pops.get(hoveredKey));
+    syncTagCover();
   }
 
   // Alerts: one element per alert id, holding a dashed line across the plot and a tag at its right
@@ -641,7 +845,14 @@ export function createChartView(
   // again on whatever the bars are now.
   function onCrosshairMove(param) {
     if (destroyed) return;
-    if (!param.point) return forget(); // left the pane (probe: also over either axis)
+    if (!param.point) {
+      // Left the pane (probe: also over either axis): the readout and any bubble's hover end now.
+      popPointer = null;
+      forget();
+      updatePopHover();
+      return;
+    }
+    popPointer = { x: param.point.x, y: param.point.y };
     const key = screenKey(param.sourceEvent);
     if (key !== null && key !== lastKey) {
       lastKey = key;
@@ -711,6 +922,22 @@ export function createChartView(
       trend = Object.hasOwn(TREND_COLORS, direction) ? direction : 'flat';
       if (mode === 'line') series.applyOptions({ color: TREND_COLORS[trend] });
       canvas.style.setProperty('--hover-color', TREND_COLORS[trend]);
+    },
+
+    // The empty plot after the newest bar, in bar widths (0, the right edge, unless asked). Both charts
+    // keep it until the next change, and every fit uses it; a change fits the drawn bars again at
+    // once. A bad value is 0.
+    setRightOffset(next) {
+      if (destroyed) return;
+      const wanted = typeof next === 'number' && Number.isFinite(next) && next > 0 ? next : 0;
+      if (wanted === rightOffset) return;
+      rightOffset = wanted;
+      chart.timeScale().applyOptions({ rightOffset });
+      gridChart.timeScale().applyOptions({ rightOffset });
+      refit(chart);
+      refit(gridChart);
+      placeOverlays();
+      schedulePlace();
     },
 
     setDim(dim) {
@@ -846,10 +1073,13 @@ export function createChartView(
       gridChart.timeScale().unsubscribeSizeChange(onGridSizeChange);
       for (const entry of pops.values()) dropPop(entry);
       pops.clear();
+      card = null; // goes with the canvas
+      hoveredKey = null;
+      popPointer = null;
       alertTags.clear();
       chart.remove();
       gridChart.remove();
-      canvas.remove(); // the hover dot and tag, the marks, the pops and the alerts go with it
+      canvas.remove(); // the hover dot and tag, the marks, the pops, the card and the alerts go with it
       series = null;
       gridSeries = null;
       averages = null;

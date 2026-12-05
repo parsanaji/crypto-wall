@@ -13,7 +13,7 @@ const trade = (offsetMs, price) => ({ kind: 'trade', id: 'BTC-USD', price, time:
 // Lets resolved or rejected history promises run their handlers.
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-function fakeView({ averages = false, loading = false } = {}) {
+function fakeView({ averages = false, loading = false, rightOffset = false } = {}) {
   const calls = [];
   const record =
     (name) =>
@@ -37,6 +37,8 @@ function fakeView({ averages = false, loading = false } = {}) {
   }
   // The solo and compare charts hear when history is loading, to keep a half-drawn chart hidden.
   if (loading) view.setLoading = record('setLoading');
+  // The solo chart can leave empty plot after the newest bar (option newestBar).
+  if (rightOffset) view.setRightOffset = record('setRightOffset');
   return view;
 }
 
@@ -47,9 +49,11 @@ function setup({
   feedState = 'live',
   withAverages = false,
   withLoading = false,
+  withRightOffset = false,
+  newestBar,
 } = {}) {
   const clock = createFakeClock();
-  const view = fakeView({ averages: withAverages, loading: withLoading });
+  const view = fakeView({ averages: withAverages, loading: withLoading, rightOffset: withRightOffset });
   const loads = [];
   const labels = [];
   const binance = [];
@@ -60,6 +64,7 @@ function setup({
     prefs,
     view,
     feedState,
+    newestBar,
     loadHistory: (request) =>
       new Promise((resolve, reject) => {
         loads.push({ ...request, resolve, reject });
@@ -356,6 +361,7 @@ test('snapshot reports what the debug handle shows', () => {
     binanceOpen: false,
     zoom: 0,
     shown: 600,
+    newestBar: 'right',
   });
 });
 
@@ -602,4 +608,121 @@ test('a renderer without setLoading is never asked', async () => {
   const context = setup();
   await loaded(context, [flat(S0, 100)]);
   assert.equal(context.view.calls.some((call) => call[0] === 'setLoading'), false);
+});
+
+// The newest bar's place (option newestBar): a renderer with setRightOffset leaves empty plot after
+// the newest bar, and the controller draws that many fewer bars, so the bar spacing stays the zoom
+// level's. Renderers without it (the row lines, the compare chart) always draw to the right edge.
+test('at the middle, half the zoom level\'s bars are drawn, and the space after them is asked for first', async () => {
+  const context = setup({ withRightOffset: true, newestBar: 'middle', prefs: { ...LINE_1S, zoom: 3 } });
+  const bars = history(700);
+  await loaded(context, bars);
+  assert.deepEqual(context.view.calls.slice(-2), [
+    ['setRightOffset', 60],
+    ['setBars', bars.slice(-60)],
+  ]);
+  const { shown, newestBar, zoom } = context.controller.snapshot();
+  assert.deepEqual({ shown, newestBar, zoom }, { shown: 60, newestBar: 'middle', zoom: 3 });
+});
+
+test('at the right edge the space asked for is none, and every bar of the zoom level is drawn', async () => {
+  const context = setup({ withRightOffset: true });
+  const bars = history(700);
+  await loaded(context, bars);
+  assert.deepEqual(context.view.calls.slice(-2), [
+    ['setRightOffset', 0],
+    ['setBars', bars.slice(-600)],
+  ]);
+  assert.equal(context.controller.snapshot().newestBar, 'right');
+});
+
+test('setNewestBar redraws once with the new count and never loads history', async () => {
+  const context = setup({ withRightOffset: true, prefs: { ...LINE_1S, zoom: 3 } });
+  const bars = history(700);
+  await loaded(context, bars);
+  const before = context.view.calls.length;
+  context.controller.setNewestBar('two-thirds');
+  context.runFrames();
+  assert.deepEqual(context.view.calls.slice(before), [
+    ['setRightOffset', 40],
+    ['setBars', bars.slice(-80)],
+  ]);
+  assert.equal(context.loads.length, 1);
+  assert.equal(context.controller.snapshot().shown, 80);
+  // The same place again asks for nothing; a bad one is the right edge.
+  context.controller.setNewestBar('two-thirds');
+  assert.equal(context.frames.size, 0);
+  context.controller.setNewestBar('sideways');
+  context.runFrames();
+  assert.deepEqual(context.view.calls.slice(-2), [
+    ['setRightOffset', 0],
+    ['setBars', bars.slice(-120)],
+  ]);
+});
+
+test('fewer bars than the place wants: all of them, with the space shrunk in proportion', async () => {
+  const context = setup({ withRightOffset: true, newestBar: 'middle' });
+  const bars = history(100);
+  await loaded(context, bars);
+  assert.deepEqual(context.view.calls.slice(-2), [
+    ['setRightOffset', 100],
+    ['setBars', bars],
+  ]);
+});
+
+test('the place holds through a mode swap, a zoom step, a size change and a refill', async () => {
+  const context = setup({ withRightOffset: true, newestBar: 'middle' });
+  await loaded(context, history(700));
+  context.controller.setMode('candles');
+  context.runFrames();
+  assert.deepEqual(context.view.named('setRightOffset').at(-1), ['setRightOffset', 300]);
+  assert.equal(lastDrawn(context).length, 300);
+  context.controller.setZoom(4);
+  context.runFrames();
+  assert.deepEqual(context.view.named('setRightOffset').at(-1), ['setRightOffset', 30]);
+  assert.equal(lastDrawn(context).length, 30);
+  context.controller.setInterval('1m');
+  context.loads[1].resolve(history(400, 60));
+  await settle();
+  context.runFrames();
+  assert.deepEqual(context.view.named('setRightOffset').at(-1), ['setRightOffset', 15]);
+  assert.equal(lastDrawn(context).length, 15);
+  context.controller.setFeedStatus('reconnecting');
+  context.controller.setFeedStatus('live');
+  context.loads[2].resolve(history(400, 60));
+  await settle();
+  context.runFrames();
+  assert.deepEqual(context.view.calls.slice(-2).map(([name]) => name), ['setRightOffset', 'setBars']);
+  assert.equal(lastDrawn(context).length, 15);
+});
+
+test('the averages follow the bars drawn at the middle', async () => {
+  const context = setup({ withRightOffset: true, withAverages: true, newestBar: 'middle', prefs: { ...LINE_1S, zoom: 3 } });
+  const bars = history(700);
+  context.controller.setAverages(true);
+  await loaded(context, bars);
+  assert.deepEqual(context.view.named('setAverageLines').at(-1), ['setAverageLines', lines(bars, 60)]);
+  assert.equal(context.view.named('setAverageLines').at(-1)[1].fast.length, 60);
+});
+
+test('a renderer that cannot leave space always draws to the right edge', async () => {
+  const context = setup({ newestBar: 'middle' }); // like the row lines' and the compare chart's
+  const bars = history(700);
+  await loaded(context, bars);
+  assert.deepEqual(lastDrawn(context), bars.slice(-600));
+  const { shown, newestBar } = context.controller.snapshot();
+  assert.deepEqual({ shown, newestBar }, { shown: 600, newestBar: 'right' });
+  context.controller.setNewestBar('middle');
+  assert.equal(context.frames.size, 0);
+  assert.equal(context.view.calls.some(([name]) => name === 'setRightOffset'), false);
+});
+
+test('after destroy, setNewestBar does nothing', () => {
+  const context = setup({ withRightOffset: true });
+  context.controller.destroy();
+  const count = context.view.calls.length;
+  context.controller.setNewestBar('middle');
+  context.runFrames();
+  assert.equal(context.frames.size, 0);
+  assert.equal(context.view.calls.length, count);
 });

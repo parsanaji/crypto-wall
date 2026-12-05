@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { NEWEST_BAR_SHARES } from '../src/zoom.js';
 import {
   BIG_MOVE_PERCENTS,
   DEFAULT_OPTIONS,
+  NEWEST_BAR_PLACES,
   OPTIONS_KEY,
   OPTION_VALUES,
   ROTATE_SECONDS,
@@ -50,6 +52,7 @@ test('the first visit gets the defaults the owner picked', () => {
     tabPrice: true,
     holdingsShown: true,
     trendLine: '24h',
+    newestBar: 'right',
   });
   assert.ok(Object.isFrozen(DEFAULT_OPTIONS));
   assert.deepEqual(createOptionsStore({ storage: memoryStorage() }).get(), DEFAULT_OPTIONS);
@@ -62,6 +65,10 @@ test('every option has its list of allowed values, and the choice lists are expo
   assert.deepEqual(ROTATE_SECONDS, [15, 30, 60, 120]);
   assert.deepEqual(TREND_LINE_WINDOWS, ['off', '1h', '4h', '24h', '7d', '30d']);
   assert.equal(OPTION_VALUES.trendLine, TREND_LINE_WINDOWS);
+  assert.deepEqual(NEWEST_BAR_PLACES, ['right', 'two-thirds', 'middle']);
+  assert.equal(OPTION_VALUES.newestBar, NEWEST_BAR_PLACES);
+  // zoom.js places the newest bar for each of these, and for nothing else.
+  assert.deepEqual(Object.keys(NEWEST_BAR_SHARES), NEWEST_BAR_PLACES);
   assert.deepEqual(Object.keys(OPTION_VALUES), Object.keys(DEFAULT_OPTIONS));
   assert.equal(OPTION_VALUES.bigMovePercent, BIG_MOVE_PERCENTS);
   assert.equal(OPTION_VALUES.whaleMinUsd, WHALE_MIN_USD);
@@ -95,6 +102,32 @@ test('a bad saved trend line window falls back to 24h on its own', () => {
   for (const value of TREND_LINE_WINDOWS) assert.equal(normalizeOptions({ trendLine: value }).trendLine, value);
   const storage = memoryStorage({ [OPTIONS_KEY]: JSON.stringify({ trendLine: 'week', rotateSeconds: 60 }) });
   assert.deepEqual(createOptionsStore({ storage }).get(), { ...DEFAULT_OPTIONS, rotateSeconds: 60 });
+});
+
+test('options saved before the newest bar\'s place existed read it as the right edge, and a bad one falls back alone', () => {
+  const saved = { ...DEFAULT_OPTIONS, highLow: false, averages: true };
+  delete saved.newestBar;
+  const storage = memoryStorage({ [OPTIONS_KEY]: JSON.stringify(saved) });
+  assert.deepEqual(createOptionsStore({ storage }).get(), { ...DEFAULT_OPTIONS, highLow: false, averages: true });
+  for (const value of ['center', 'Middle', '2/3', 0.5, true, null, '']) {
+    assert.deepEqual(normalizeOptions({ newestBar: value, averages: true }), { ...DEFAULT_OPTIONS, averages: true }, String(value));
+  }
+  for (const value of NEWEST_BAR_PLACES) assert.equal(normalizeOptions({ newestBar: value }).newestBar, value);
+});
+
+test('the newest bar\'s place is saved like any option', () => {
+  const storage = memoryStorage();
+  const store = createOptionsStore({ storage });
+  const heard = [];
+  store.subscribe((options, key) => heard.push([key, options.newestBar]));
+  assert.equal(store.set('newestBar', 'middle'), true);
+  assert.equal(store.set('newestBar', 'left'), false);
+  assert.equal(createOptionsStore({ storage }).get().newestBar, 'middle');
+  assert.equal(store.set('newestBar', 'two-thirds'), true);
+  assert.deepEqual(heard, [
+    ['newestBar', 'middle'],
+    ['newestBar', 'two-thirds'],
+  ]);
 });
 
 test('the trend line window is saved like any option, off included', () => {

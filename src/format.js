@@ -1,5 +1,6 @@
-// Pure text formatting: prices, the 24h change, clock and status labels, and the per-character
-// layout the view uses to keep digits in fixed-width cells. No DOM, no state.
+// Pure text formatting: prices, the 24h change, short and exact dollars, coin amounts, clock, date
+// and status labels, and the per-character layout the view uses to keep digits in fixed-width
+// cells. No DOM, no state.
 
 export const PLACEHOLDER = '—';
 const MINUS = '−';
@@ -66,6 +67,25 @@ export function formatUsdShort(value) {
   return `$${scaled}${SHORT_UNITS[index].suffix}`;
 }
 
+// Exact dollars for the whale card: whole dollars with separators ($1,243,512).
+const wholeDollars = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+
+export function formatUsdWhole(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return PLACEHOLDER;
+  return `$${wholeDollars.format(Math.round(value))}`;
+}
+
+// A coin amount with its symbol (`12.7431 BTC`), with as many decimals as make the last digit worth
+// between $1 and $10 at `price`: four for BTC near $100,000, two for a coin near $100, none for a
+// coin priced in cents. Without a symbol, the number alone.
+export function formatCoinAmount(amount, price, symbol = '') {
+  const ok = (value) => typeof value === 'number' && Number.isFinite(value);
+  if (!ok(amount) || amount < 0 || !ok(price) || price <= 0) return PLACEHOLDER;
+  const decimals = Math.min(8, Math.max(0, Math.ceil(Math.log10(price)) - 1));
+  const text = priceFormatter(decimals).format(amount);
+  return typeof symbol === 'string' && symbol !== '' ? `${text} ${symbol}` : text;
+}
+
 // Local wall-clock time as HH:MM:SS.
 export function formatClock(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
@@ -73,6 +93,21 @@ export function formatClock(ms) {
   return [date.getHours(), date.getMinutes(), date.getSeconds()]
     .map((part) => String(part).padStart(2, '0'))
     .join(':');
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// A moment in local time: `14:02:11` on the same local day as `now`, else with the date first
+// (`Dec 4, 14:02:11`; `Jan 2 2025, 08:05:03` in another year). Without a usable `now`, the time.
+export function formatWhen(ms, now) {
+  const clock = formatClock(ms);
+  if (clock === '' || typeof now !== 'number' || !Number.isFinite(now)) return clock;
+  const date = new Date(ms);
+  const today = new Date(now);
+  const sameYear = date.getFullYear() === today.getFullYear();
+  if (sameYear && date.getMonth() === today.getMonth() && date.getDate() === today.getDate()) return clock;
+  const day = `${MONTHS[date.getMonth()]} ${date.getDate()}`;
+  return sameYear ? `${day}, ${clock}` : `${day} ${date.getFullYear()}, ${clock}`;
 }
 
 // The line shown under the wall when the feed is not live. Empty while connecting or live.

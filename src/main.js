@@ -2,11 +2,11 @@
 // solo-mode persistence, the saved chart choice, the options store and panel, the price in the
 // browser tab, the rows' trend lines (rebuilt when their window changes), the big-move pulse and
 // its sound, the stats column's feeds, the chart's overlays (high/low marks, averages, whale
-// pops), the alerts (check, banner, chime, notification), the coin list picked on the page (read
-// once at start; a change saves and reloads) and what a coin Coinbase does not list shows, the
-// holdings (each row's line and the total), the compare view (one chart controller per coin
-// drawing into one compare chart) and its saved state, auto-rotate and its notice, performing the
-// keys' actions (keys.js decides them) and the debug handle.
+// pops) and its newest bar's place, the alerts (check, banner, chime, notification), the coin list
+// picked on the page (read once at start; a change saves and reloads) and what a coin Coinbase does
+// not list shows, the holdings (each row's line and the total), the compare view (one chart
+// controller per coin drawing into one compare chart) and its saved state, auto-rotate and its
+// notice, performing the keys' actions (keys.js decides them) and the debug handle.
 import { addRefusalText, alertBannerText, createAlerts } from './alerts.js';
 import { createAlertsSection } from './alerts-panel.js';
 import { createBanners } from './banner.js';
@@ -151,8 +151,8 @@ const canUseBinance = (coin) => typeof coin.binance === 'string';
 
 function renderChartControls() {
   if (chart === null) return;
-  const { mode, interval, source, zoom } = chart.controller.snapshot();
-  view.renderChartControls({ mode, interval, source, zoom, binanceEnabled: canUseBinance(chart.coin) });
+  const { mode, interval, source, zoom, newestBar } = chart.controller.snapshot();
+  view.renderChartControls({ mode, interval, source, zoom, newestBar, binanceEnabled: canUseBinance(chart.coin) });
 }
 
 // The solo coin's chart: made when a coin goes solo, destroyed when it leaves solo (which also
@@ -172,6 +172,7 @@ function showChart(id) {
       onAlertRequest: (price) => addAlertFromChart(coin.id, price),
       onAlertRemove: (id) => guardAlerts(() => alerts.remove(id)),
       onAlertFocusGone: () => view.focusChartControls(),
+      symbol: coin.symbol,
     });
   } catch (error) {
     console.error('[crypto-wall] the chart could not start:', error);
@@ -184,6 +185,7 @@ function showChart(id) {
     loadHistory: loadChartHistory,
     openBinance,
     feedState,
+    newestBar: currentOptions.newestBar,
     onLabel: (label) => view.renderChartLabel(label),
   });
   chart = { coin, controller, view: chartView };
@@ -372,6 +374,16 @@ const whales = createWhalePops({
   play: (name) => sound.play(name),
 });
 guardAverages(() => view.renderAveragesLegend(currentOptions.averages));
+
+// The newest bar's place on the solo chart (option newestBar, Chart section): the controller draws
+// fewer bars and leaves the rest of the zoom level's width empty after the newest one, at once and
+// with the bars it holds; the zoom readout then says the time those bars cover.
+const guardNewestBar = guard('the newest candle option');
+optionsStore.subscribe((options, key) => {
+  if (key !== 'newestBar' || chart === null) return;
+  guardNewestBar(() => chart.controller.setNewestBar(options.newestBar));
+  renderChartControls();
+});
 
 optionsStore.subscribe((options, key) => {
   if (key === 'highLow' && chart !== null) guardMarks(() => chart.view.setHighLow(options.highLow));
@@ -802,6 +814,9 @@ const networkFetch = (url, init) => fetch(url, init);
 
 // The trend line's chips: Off 1H 4H 24H 7D 30D.
 const trendLineChip = (value) => trendWindow(value)?.label ?? 'Off';
+// The newest candle's chips: Right ⅔ Middle.
+const NEWEST_BAR_CHIPS = Object.freeze({ right: 'Right', 'two-thirds': '⅔', middle: 'Middle' });
+const newestBarChip = (value) => NEWEST_BAR_CHIPS[value] ?? value;
 
 // The options panel: the gear left of the fullscreen button, or O. Only controls for features that
 // exist are listed; each feature adds its own line here. A panel that cannot start costs only
@@ -827,6 +842,7 @@ const OPTION_SECTIONS = [
   {
     title: 'Chart',
     items: [
+      { kind: 'choice', key: 'newestBar', label: 'Newest candle', format: newestBarChip },
       { kind: 'switch', key: 'highLow', label: 'High/low marks' },
       { kind: 'switch', key: 'averages', label: 'Averages (EMA 9, 21)' },
       { kind: 'switch', key: 'whalePops', label: 'Whale pops' },
@@ -1000,7 +1016,8 @@ requestWakeLock();
 // unless a Binance socket is connecting or open), cryptoWall.rowLines for the trend lines ({} while off),
 // cryptoWall.options for the current options, cryptoWall.pulse(id, 'up' | 'down') to run a big
 // move's pulse (and its sound, when on) without waiting for the market, cryptoWall.whales for each
-// coin's whale pops, cryptoWall.whale(id, usd, 'buy' | 'sell') to make one, cryptoWall.alerts for
+// coin's whale pops, cryptoWall.whale(id, usd, 'buy' | 'sell', { fills, taker }) to make one,
+// cryptoWall.alerts for
 // the alerts, and cryptoWall.crossAlerts(id, price) to run a tick of that price for that coin through
 // the alerts (check, banner, pulse, chime, notification) without waiting for the market,
 // cryptoWall.coins for the coins on the wall, cryptoWall.unlisted for the ones Coinbase refused this
@@ -1008,6 +1025,7 @@ requestWakeLock();
 // cryptoWall.compare for the compare view ({ on, interval, zoom, legend, controllers }), and
 // cryptoWall.rotate for auto-rotate's timer ({ running, nextAt, pausedUntil }), with
 // cryptoWall.rotateNow() to run one step at once.
+let debugTakers = 0; // names the debug handle's multi-fill orders
 window.cryptoWall = {
   feed,
   prices,
@@ -1046,17 +1064,28 @@ window.cryptoWall = {
   get whales() {
     return whales.logs();
   },
-  // One trade of `usd` dollars at the coin's price on screen and this moment, down the same path as
-  // a real Coinbase trade. Returns whether it popped: false while whale pops are off, before the
-  // coin's first price, for a bad coin, amount or side, or under the smallest pop size.
-  whale(id, usd, side) {
+  // An order of `usd` dollars at the coin's price on screen and this moment, down the same path as
+  // real Coinbase trades: one trade, or `fills` trades of one taker, each a step of 0.001% further
+  // (up for a buy, down for a sell), the way a big order sweeps the book. A `taker` name makes the
+  // trades that taker's, so a later call with the same name grows the same order. Returns whether it
+  // popped or grew a pop: false while whale pops are off, before the coin's first price, for a bad
+  // coin, amount, side or fill count, or under the smallest pop size.
+  whale(id, usd, side, { fills = 1, taker = null } = {}) {
     let popped = false;
     guardWhales(() => {
       const price = prices[id];
       if (!currentOptions.whalePops || !COINS.some((coin) => coin.id === id)) return;
       if (!(price > 0) || !(usd > 0) || (side !== 'buy' && side !== 'sell')) return;
-      const trade = { kind: 'trade', id, price, time: Date.now(), size: usd / price, side, taker: null };
-      popped = whales.push(trade) !== null;
+      if (!Number.isInteger(fills) || fills < 1 || fills > 100) return;
+      debugTakers += 1;
+      const name = typeof taker === 'string' && taker !== '' ? `debug-${taker}` : fills > 1 ? `debug-${debugTakers}` : null;
+      const step = side === 'buy' ? 0.00001 : -0.00001;
+      const time = Date.now();
+      for (let fill = 0; fill < fills; fill += 1) {
+        const at = price * (1 + step * fill);
+        const trade = { kind: 'trade', id, price: at, time, size: usd / fills / at, side, taker: name };
+        popped = whales.push(trade) !== null || popped;
+      }
     });
     return popped;
   },

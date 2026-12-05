@@ -1496,12 +1496,19 @@ body.is-idle .chart * {
   border-color: transparent transparent rgba(255, 255, 255, 0.22);
 }
 
-/* ---- Whale pops on the chart (feature pack 6). chart-view.js keeps one .chart-pop per pop at
-   --pop-x, --pop-y (the circle's centre) with --pop-size its diameter and data-side buy or sell (the
-   taker's side). is-new pops it in once; is-settled (8 s after the pop's own time) shrinks it to an
-   8 px dot and fades the amount; is-off hides it, without ending it, while its bar or price is out
-   of view; is-label-left puts the amount on the circle's left near the price axis; is-label-hidden
-   hides the amount of a pop with a newer one in its bar. ---- */
+/* ---- Whale pops on the chart (feature pack 6; slice 9b). chart-view.js keeps one .chart-pop per
+   pop at --pop-x, --pop-y (the bubble's centre) with --pop-size its diameter fresh and --pop-dot its
+   diameter settled (whales.js popDiameter, settledDiameter), and data-side buy or sell (the taker's
+   side). Each is a small glass bead in its side's colour: clear in the middle so the price under it
+   shows through, a deeper colour toward the rim, a highlight toward the top left, light gathered at
+   the bottom inside, a darker lower rim, a faint glow and a soft shadow under it, so it floats over
+   the chart. Everything is static: nothing runs on a bubble at rest. is-new pops it in once;
+   is-settled (8 s after the pop's own time) shrinks it to its settled bead and fades the amount;
+   is-off hides it, without ending it, while its bar or price is out of view; is-label-left puts the
+   amount on the circle's left near the price axis; is-label-hidden hides the amount of a pop with a
+   newer one in its bar. is-hovered (the pointer on it; chart-view.js does the hit test) lifts it:
+   larger by whales.js POP_LIFT (POP_DOT_LIFT settled), brighter, a wider glow and a deeper shadow,
+   above the other bubbles; and .chart-pop-card, one per chart, says what the order was. ---- */
 .chart-pop {
   --pop-color: var(--up);
   position: absolute;
@@ -1521,21 +1528,86 @@ body.is-idle .chart * {
   visibility: hidden;
 }
 
-/* A translucent fill and a 1 px ring. The size eases when an order grows and when it settles. */
+/* Stacking while a bubble is hovered: the other bubbles, then the card, then the chart's own hover
+   dot and price tag (last in the canvas before; the z-index keeps them above the card), then the
+   hovered bubble itself. A bubble sits on the price it traded at, so the dot riding the line under
+   the pointer would otherwise cover a small bead whole; above it, the bead shows its lift and the dot
+   shows through the glass. */
+.chart-pop-card {
+  z-index: 3;
+}
+
+.chart-canvas > .chart-hover-dot,
+.chart-canvas > .chart-hover-tag {
+  z-index: 4;
+}
+
+.chart-pop.is-hovered {
+  z-index: 5;
+}
+
+/* A hovered bubble at the newest bar reaches under the hover price tag (chart-view.js is-tag-covered):
+   the tag steps aside while it is hovered, since the card gives the order's price. The dot and the
+   dim stay. */
+.chart-canvas.is-hovering.is-tag-covered .chart-hover-tag {
+  opacity: 0;
+  transition: opacity var(--dur-instant) linear;
+}
+
+/* The bead. --d is the drawn diameter; the shadows are worked out from it so the bead looks the same
+   at 8 px and at 64 px. The size eases when an order grows and when it settles; the lift eases in and
+   out. */
 .chart-pop-circle {
+  --d: var(--pop-size, 18px);
+  --pop-glow: color-mix(in srgb, var(--pop-color) 30%, transparent);
+  --pop-shadow: 0 calc(var(--d) * 0.2 + 1px) calc(var(--d) * 0.3 + 2px) rgba(0, 0, 0, 0.5);
   position: absolute;
   top: 0;
   left: 0;
-  width: var(--pop-size, 18px);
-  height: var(--pop-size, 18px);
-  border: 1px solid color-mix(in srgb, var(--pop-color) 85%, transparent);
+  width: var(--d);
+  height: var(--d);
   border-radius: 50%;
-  background: color-mix(in srgb, var(--pop-color) 22%, transparent);
+  background:
+    radial-gradient(
+      ellipse 58% 36% at 56% 84%,
+      color-mix(in srgb, var(--pop-color) 62%, rgba(255, 255, 255, 0.4)) 0%,
+      color-mix(in srgb, var(--pop-color) 22%, transparent) 60%,
+      transparent 100%
+    ),
+    radial-gradient(
+      circle at 40% 34%,
+      color-mix(in srgb, var(--pop-color) 6%, transparent) 0%,
+      color-mix(in srgb, var(--pop-color) 22%, transparent) 50%,
+      color-mix(in srgb, var(--pop-color) 58%, transparent) 82%,
+      color-mix(in srgb, var(--pop-color) 80%, #000 20%) 100%
+    );
+  box-shadow:
+    inset 0 calc(var(--d) * -0.1) calc(var(--d) * 0.14) rgba(0, 0, 0, 0.32),
+    inset 0 calc(var(--d) * 0.035 + 0.5px) calc(var(--d) * 0.05) rgba(255, 255, 255, 0.3),
+    0 0 0 0.5px color-mix(in srgb, var(--pop-color) 75%, transparent),
+    0 0 calc(var(--d) * 0.45 + 2px) var(--pop-glow),
+    var(--pop-shadow);
   translate: -50% -50%;
   transition:
     width var(--dur-move) var(--ease-enter-soft),
     height var(--dur-move) var(--ease-enter-soft),
-    background-color var(--dur-move) var(--ease-enter-soft);
+    box-shadow var(--dur-small) var(--ease-enter-soft),
+    scale var(--dur-small) var(--ease-enter-soft);
+}
+
+/* The highlight: a small bright spot toward the top left and a soft sheen over the upper half, as
+   on a glass dome. Its own layer, so the lift can brighten it with opacity alone. */
+.chart-pop-circle::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse 22% 15% at 34% 25%, rgba(255, 255, 255, 0.98) 0%, rgba(255, 255, 255, 0.7) 35%, transparent 100%),
+    radial-gradient(ellipse 46% 30% at 38% 27%, rgba(255, 255, 255, 0.22) 0%, transparent 100%),
+    radial-gradient(ellipse 78% 40% at 50% 6%, rgba(255, 255, 255, 0.16) 0%, transparent 100%);
+  opacity: 0.82;
+  transition: opacity var(--dur-small) var(--ease-enter-soft);
 }
 
 /* The amount, 6 px from the circle's edge (whales.js POP_LABEL_GAP). */
@@ -1569,10 +1641,23 @@ body.is-idle .chart * {
   animation: pop-label-in var(--dur-small) var(--ease-enter-soft) 160ms backwards;
 }
 
+/* Settled: the smaller bead (8 px at the minimum, 14 px at ten times it), a little more colour so
+   it still reads as a bead at that size. */
 .chart-pop.is-settled .chart-pop-circle {
-  width: 8px;
-  height: 8px;
-  background: color-mix(in srgb, var(--pop-color) 55%, transparent);
+  --d: var(--pop-dot, 8px);
+  --pop-glow: color-mix(in srgb, var(--pop-color) 22%, transparent);
+  background:
+    radial-gradient(
+      ellipse 62% 40% at 55% 84%,
+      color-mix(in srgb, var(--pop-color) 60%, rgba(255, 255, 255, 0.3)) 0%,
+      transparent 100%
+    ),
+    radial-gradient(
+      circle at 40% 34%,
+      color-mix(in srgb, var(--pop-color) 22%, transparent) 0%,
+      color-mix(in srgb, var(--pop-color) 45%, transparent) 55%,
+      color-mix(in srgb, var(--pop-color) 85%, #000 15%) 100%
+    );
 }
 
 .chart-pop.is-settled .chart-pop-label {
@@ -1584,6 +1669,153 @@ body.is-idle .chart * {
 .chart-pop.is-label-hidden .chart-pop-label {
   opacity: 0;
   animation: none;
+}
+
+/* Lifted: larger (whales.js POP_LIFT and POP_DOT_LIFT, which the card's place counts on), a brighter
+   highlight, a wider glow and a shadow further down and softer, as if it rose toward the viewer.
+   The amount gives way to the card. An idle page (no mouse movement for 3 s) puts it back down. */
+body:not(.is-idle) .chart-pop.is-hovered .chart-pop-circle {
+  --pop-glow: color-mix(in srgb, var(--pop-color) 48%, transparent);
+  --pop-shadow: 0 calc(var(--d) * 0.34 + 3px) calc(var(--d) * 0.5 + 5px) rgba(0, 0, 0, 0.55);
+  scale: 1.12;
+  transition:
+    width var(--dur-move) var(--ease-enter-soft),
+    height var(--dur-move) var(--ease-enter-soft),
+    box-shadow var(--dur-feedback) var(--ease-enter),
+    scale var(--dur-feedback) var(--ease-enter);
+}
+
+body:not(.is-idle) .chart-pop.is-hovered.is-settled .chart-pop-circle {
+  scale: 1.5;
+}
+
+body:not(.is-idle) .chart-pop.is-hovered .chart-pop-circle::before {
+  opacity: 1;
+  transition: opacity var(--dur-feedback) var(--ease-enter);
+}
+
+body:not(.is-idle) .chart-pop.is-hovered .chart-pop-label {
+  opacity: 0;
+  transition: opacity var(--dur-instant) linear;
+}
+
+/* The card: one per chart, its top left corner at --card-x, --card-y in the plot (chart-view.js keeps
+   it beside the lifted bubble and inside the plot, whales.js placePopCard), moved by translate only
+   and never gliding: a move to another bubble swaps the content at the new place. is-shown fades it
+   in and lifts it a few pixels (the inner body moves, the outer place stays); it fades out faster.
+   The options' and the hover tag's glass, tinted by the side (data-side). */
+.chart-pop-card {
+  --pop-color: var(--up);
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max-content;
+  pointer-events: none;
+  translate: var(--card-x, 0) var(--card-y, 0);
+}
+
+.chart-pop-card[data-side='sell'] {
+  --pop-color: var(--down);
+}
+
+.chart-pop-card-body {
+  min-width: 12em;
+  padding: 0.7em 0.85em 0.65em;
+  border: 1px solid var(--glass-border);
+  border-radius: 0.95em;
+  background:
+    linear-gradient(color-mix(in srgb, var(--pop-color) 8%, transparent) 0 0),
+    rgba(16, 18, 22, 0.8);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    0 0 28px color-mix(in srgb, var(--pop-color) 12%, transparent),
+    0 14px 40px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+  font-size: clamp(12px, 1.35vmin, 14px);
+  line-height: 1.25;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  translate: 0 6px;
+  transition:
+    opacity 90ms var(--ease-exit),
+    translate 0s linear 90ms;
+}
+
+.chart-pop-card.is-shown .chart-pop-card-body {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 140ms var(--ease-enter-soft),
+    translate 140ms var(--ease-enter);
+}
+
+body.is-idle .chart-pop-card.is-shown .chart-pop-card-body {
+  opacity: 0;
+  transition: opacity var(--dur-exit) var(--ease-exit);
+}
+
+/* The side chip and the exact dollars. */
+.chart-pop-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55em;
+  margin-bottom: 0.6em;
+}
+
+.chart-pop-card-side {
+  padding: 0.2em 0.6em;
+  border: 1px solid color-mix(in srgb, var(--pop-color) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pop-color) 16%, transparent);
+  color: var(--pop-color);
+  font-size: 0.82em;
+  font-weight: 650;
+  line-height: 1.1;
+}
+
+.chart-pop-card-usd {
+  font-size: 1.32em;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.1;
+}
+
+/* The facts: a dim name on the left, the value on the right. */
+.chart-pop-card-rows {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.3em 1.2em;
+}
+
+.chart-pop-card-row {
+  display: contents;
+}
+
+.chart-pop-card-row[hidden] {
+  display: none;
+}
+
+.chart-pop-card-label {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.chart-pop-card-row > :last-child {
+  justify-self: end;
+  font-weight: 550;
+}
+
+/* What it was: one quiet line under a hairline. */
+.chart-pop-card-note {
+  display: block;
+  margin-top: 0.6em;
+  padding-top: 0.5em;
+  border-top: 1px solid var(--glass-border);
+  color: var(--text-dim);
+  font-size: 0.86em;
 }
 
 /* From nothing, a little past full size, and back. */
@@ -2818,13 +3050,28 @@ body:has(> .holdings-total:not([hidden])) .compare-box {
   }
 
   /* Whale pops: no pop-in scale, they just appear; the settle is the same without the shrinking
-     motion (the circle becomes the dot at once), and the amount still fades. */
+     motion (the circle becomes the settled bead at once), and the amount still fades. */
   .chart-pop.is-new .chart-pop-circle {
     animation: none;
   }
 
-  .chart-pop-circle {
+  .chart-pop-circle,
+  .chart-pop-circle::before,
+  body:not(.is-idle) .chart-pop.is-hovered .chart-pop-circle,
+  body:not(.is-idle) .chart-pop.is-hovered .chart-pop-circle::before {
     transition: none;
+  }
+
+  /* The lift without the growing: the brighter highlight, the glow and the shadow change at once.
+     The card fades without rising. */
+  body:not(.is-idle) .chart-pop.is-hovered .chart-pop-circle,
+  body:not(.is-idle) .chart-pop.is-hovered.is-settled .chart-pop-circle {
+    scale: none;
+  }
+
+  .chart-pop-card-body,
+  .chart-pop-card.is-shown .chart-pop-card-body {
+    translate: none;
   }
 
   /* Alert banners: no slide, they just appear. A new stats line and a new alert on the chart just

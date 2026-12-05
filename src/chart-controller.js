@@ -2,13 +2,15 @@
 // animation frame (only the newest bars its zoom level covers), refills after a reconnect, dims
 // while its source is down, keeps the Binance socket open only while Binance is shown, and computes
 // the averages overlay when it is on, and tells a renderer that asks (setLoading) while history
-// loads. No DOM and no network of its own: the renderer, the history
-// loader, the Binance opener, frames, timers and the clock are injected.
+// loads. A renderer that can leave empty plot after the newest bar (setRightOffset, the solo chart)
+// gets the newest bar at the place newestBar asks for: fewer bars, and the space after them asked
+// for before each full redraw (zoom.js newestBarLayout). No DOM and no network of its own: the
+// renderer, the history loader, the Binance opener, frames, timers and the clock are injected.
 import { averageLines, newestAverages } from './averages.js';
 import { backoffDelay } from './backoff.js';
 import { createSeries } from './bars.js';
 import { INTERVALS, intervalById } from './intervals.js';
-import { normalizeZoom, zoomBars } from './zoom.js';
+import { newestBarLayout, normalizeNewestBar, normalizeZoom, shownBars } from './zoom.js';
 
 export const HISTORY_TIMEOUT_MS = 10000;
 export const ADVANCE_EVERY_MS = 1000;
@@ -25,6 +27,7 @@ export function createChartController({
   loadHistory,
   openBinance = null,
   feedState = 'live',
+  newestBar: wantedNewestBar = 'right',
   onLabel = () => {},
   requestFrame = (fn) => requestAnimationFrame(fn),
   cancelFrame = (id) => cancelAnimationFrame(id),
@@ -65,6 +68,11 @@ export function createChartController({
   // A renderer may want to know while history loads (the solo and compare charts hold a half-drawn
   // chart back until it is there, then fade it in); the row lines' sparkline view does not ask.
   const tellsLoading = typeof view.setLoading === 'function';
+  // Only a renderer that can leave space after the newest bar places it anywhere but the right
+  // edge; the row lines' and the compare chart's renderers cannot, and draw exactly as before.
+  const placesNewest = typeof view.setRightOffset === 'function';
+  const pickNewestBar = (wanted) => (placesNewest ? normalizeNewestBar(wanted) : 'right');
+  let newestBar = pickNewestBar(wantedNewestBar);
   let averages = false;
   let averagesBefore = null; // the averages at the bar before the newest, for the cheap update
 
@@ -91,7 +99,7 @@ export function createChartController({
   // Over every bar the series holds, so the extra bars warm the averages up; drawn for the bars in
   // view only. Always after the bars they belong to.
   function drawAverages(bars) {
-    const { fast, slow, before } = averageLines(bars, zoomBars(interval, zoom));
+    const { fast, slow, before } = averageLines(bars, shownBars(interval, zoom, newestBar));
     averagesBefore = before;
     view.setAverageLines({ fast, slow });
   }
@@ -99,9 +107,13 @@ export function createChartController({
   function draw() {
     frame = null;
     if (needsFull) {
-      // Zoom draws only the newest part; the series still holds every shown bar and more.
+      // Zoom (and a newest bar left of the right edge) draws only the newest part; the series still
+      // holds every shown bar and more. The space after the newest bar goes first, so the renderer
+      // fits the new bars to it at once.
       const bars = series.bars();
-      view.setBars(bars.slice(-zoomBars(interval, zoom)));
+      const layout = newestBarLayout(interval, zoom, newestBar, bars.length);
+      if (placesNewest) view.setRightOffset(layout.rightOffset);
+      view.setBars(layout.bars === 0 ? [] : bars.slice(-layout.bars));
       if (averages) drawAverages(bars);
     } else if (needsLast) {
       const last = series.last();
@@ -311,6 +323,16 @@ export function createChartController({
       redrawAll();
     },
 
+    // Where the newest bar sits: 'right', 'two-thirds' or 'middle' (zoom.js; a bad value is the
+    // right edge). It only redraws, with the bars the series already holds. A renderer that cannot
+    // leave space keeps the right edge.
+    setNewestBar(value) {
+      const next = pickNewestBar(value);
+      if (destroyed || next === newestBar) return;
+      newestBar = next;
+      redrawAll();
+    },
+
     // The averages overlay (EMA 9 and 21) on or off. On: drawn with the next full redraw. Off: taken
     // away at once. A renderer without the averages calls keeps it off.
     setAverages(on) {
@@ -349,7 +371,8 @@ export function createChartController({
         lateTrades,
         binanceOpen: binance !== null,
         zoom,
-        shown: zoomBars(interval, zoom),
+        shown: shownBars(interval, zoom, newestBar),
+        newestBar,
       };
     },
 

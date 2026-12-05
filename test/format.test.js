@@ -4,8 +4,11 @@ import {
   diffChars,
   formatChange,
   formatClock,
+  formatCoinAmount,
   formatPrice,
   formatUsdShort,
+  formatUsdWhole,
+  formatWhen,
   isNarrowChar,
   statusLabel,
   textWidthEm,
@@ -129,4 +132,38 @@ test('formatUsdShort: placeholder for anything that is not a number of dollars',
   for (const value of [NaN, Infinity, -5, '1000', null, undefined]) {
     assert.equal(formatUsdShort(value), '—', String(value));
   }
+});
+
+test('formatUsdWhole: whole dollars with separators, rounded', () => {
+  assert.equal(formatUsdWhole(1243512.4), '$1,243,512');
+  assert.equal(formatUsdWhole(1243512.5), '$1,243,513');
+  assert.equal(formatUsdWhole(99999.99), '$100,000');
+  assert.equal(formatUsdWhole(0), '$0');
+  for (const bad of [undefined, null, NaN, Infinity, -1, '5']) assert.equal(formatUsdWhole(bad), '—');
+});
+
+// The last digit is worth between $1 and $10 at the coin's price: more digits for BTC, fewer for a
+// coin priced in dollars, none for one priced in cents.
+test("formatCoinAmount: digits by the coin's price, separators, the symbol after it", () => {
+  assert.equal(formatCoinAmount(12.74312345, 97412.33, 'BTC'), '12.7431 BTC');
+  assert.equal(formatCoinAmount(1.5, 3500, 'ETH'), '1.500 ETH');
+  assert.equal(formatCoinAmount(1204.5321, 141.2, 'SOL'), '1,204.53 SOL');
+  assert.equal(formatCoinAmount(2500.26, 48.3, 'ZEC'), '2,500.3 ZEC');
+  assert.equal(formatCoinAmount(812345.6, 0.31, 'DOGE'), '812,346 DOGE');
+  assert.equal(formatCoinAmount(40000000.2, 0.00002, 'SHIB'), '40,000,000 SHIB');
+  assert.equal(formatCoinAmount(2, 100000, 'BTC'), '2.0000 BTC');
+  assert.equal(formatCoinAmount(3, 10, 'X'), '3 X');
+  assert.equal(formatCoinAmount(0.5, 97000), '0.5000'); // no symbol: the number alone
+  assert.equal(formatCoinAmount(Number.NaN, 97000, 'BTC'), '—');
+  assert.equal(formatCoinAmount(1, 0, 'BTC'), '—');
+});
+
+test('formatWhen: the clock with seconds today, the date before it on another day', () => {
+  const now = new Date(2026, 11, 5, 9, 30, 0).getTime();
+  assert.equal(formatWhen(new Date(2026, 11, 5, 14, 2, 11).getTime(), now), '14:02:11');
+  assert.equal(formatWhen(new Date(2026, 11, 5, 0, 0, 1).getTime(), now), '00:00:01');
+  assert.equal(formatWhen(new Date(2026, 11, 4, 23, 59, 59).getTime(), now), 'Dec 4, 23:59:59');
+  assert.equal(formatWhen(new Date(2025, 0, 2, 8, 5, 3).getTime(), now), 'Jan 2 2025, 08:05:03');
+  assert.equal(formatWhen(Number.NaN, now), '');
+  assert.equal(formatWhen(now, Number.NaN), '09:30:00'); // no clock to compare: the time alone
 });

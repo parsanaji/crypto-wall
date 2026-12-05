@@ -1,12 +1,16 @@
-// Whale pops (feature pack 6): big orders on Coinbase. createWhaleTracker adds up the fills one
-// order makes (they share the taker's order id, since one big order sweeps many prices) and reports
-// a pop once the order's dollars reach the chosen minimum, then reports it again, updated, as more
-// of its fills arrive; it keeps each coin's newest pops for the session (the trade Coinbase replays
-// on every connect is left out, so an old order never pops twice). createWhalePops follows the
-// options and decides what a pop does (show it, tick). The rest is the arithmetic of a pop on the
-// chart: its size, the bar it belongs to, the side its amount goes, which amounts in one bar stay
-// shown. Pure: no DOM, no clock of its own; times come with the trades, and the coordinator's clock
-// is injected.
+// Whale pops (feature pack 6; slice 9b): big orders on Coinbase. createWhaleTracker adds up the
+// fills one order makes (they share the taker's order id, since one big order sweeps many prices)
+// and reports a pop once the order's dollars reach the chosen minimum, then reports it again,
+// updated, as more of its fills arrive; each pop carries the order's facts (dollars, coin amount,
+// fills, average, lowest and highest fill, first and newest time); it keeps each coin's newest pops
+// for the session (the trade Coinbase replays on every connect is left out, so an old order never
+// pops twice). createWhalePops follows the options and decides what a pop does (show it, tick). The
+// rest is the arithmetic of a pop on the chart: its size fresh and settled, the bar it belongs to,
+// the side its amount goes, which amounts in one bar stay shown, which bubble the pointer is on,
+// where the hover card goes and what it says, whether a hovered bubble reaches the chart's hover
+// price tag. Pure: no DOM, no clock of its own; times come with
+// the trades, and the coordinator's clock is injected.
+import { formatCoinAmount, formatPrice, formatUsdWhole, formatWhen } from './format.js';
 
 // The orders remembered while their fills add up. Fills of one order arrive together, so a couple
 // of hundred recent takers is plenty, and memory stays bounded however long the wall runs.
@@ -15,12 +19,25 @@ export const WHALE_TAKERS = 200;
 export const WHALE_POPS_KEPT = 40;
 // A pop's label fades and its circle shrinks to a dot this long after the pop's own time.
 export const POP_SETTLE_MS = 8000;
-// Circle diameters: the minimum size, ten times it (and more), and the dot a settled pop becomes.
+// Circle diameters: the minimum size, ten times it (and more), and the bead a settled pop becomes,
+// from POP_DOT_PX at the minimum to POP_DOT_MAX_PX at ten times it.
 export const POP_MIN_PX = 18;
 export const POP_MAX_PX = 64;
 export const POP_DOT_PX = 8;
+export const POP_DOT_MAX_PX = 14;
 // Pixels between a circle's edge and its amount.
 export const POP_LABEL_GAP = 6;
+// Hover: a bubble is hit within its radius, and never less than this far from its centre, so the
+// small settled ones are easy to hit. The hovered one keeps the hover this much past it, so a
+// pointer on the edge never flickers.
+export const POP_HIT_MIN_PX = 14;
+export const POP_HIT_SLACK_PX = 2;
+// How much a hovered bubble grows (styles.css lifts it by the same scale): fresh and settled.
+export const POP_LIFT = 1.12;
+export const POP_DOT_LIFT = 1.5;
+// The hover card: pixels between it and the lifted bubble's edge, and kept clear of the plot's edges.
+export const POP_CARD_GAP = 12;
+export const POP_CARD_INSET = 6;
 
 const SIDES = new Set(['buy', 'sell']);
 const isPositive = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -41,11 +58,28 @@ function usable(trade) {
   );
 }
 
-const copy = ({ key, coin, side, usd, price, time }) => ({ key, coin, side, usd, price, time });
+// A pop as handed out: `price` and `time` are the newest fill's (where the pop is drawn); `amount`
+// is the coins traded, `average` the dollars per coin, `low` and `high` the lowest and highest fill
+// price, `firstTime` the first fill's time.
+const copy = ({ key, coin, side, usd, price, time, amount, fills, low, high, firstTime }) => ({
+  key,
+  coin,
+  side,
+  usd,
+  price,
+  time,
+  amount,
+  fills,
+  average: usd / amount,
+  low,
+  high,
+  firstTime,
+});
 
 export function createWhaleTracker({ minUsd = 100000 } = {}) {
   let minimum = isPositive(minUsd) ? minUsd : 100000;
-  // `${coin} ${taker}` -> the order so far: { key, coin, side, usd, price, time, popped }. A Map
+  // `${coin} ${taker}` -> the order so far: { key, coin, side, usd, amount, fills, low, high,
+  // firstTime, price, time, popped }. A Map
   // keeps insertion order, and a taker seen again is moved to the end, so the first entry is
   // always the one seen longest ago.
   let takers = new Map();
@@ -67,8 +101,9 @@ export function createWhaleTracker({ minUsd = 100000 } = {}) {
 
   return {
     // A Coinbase trade of any coin. Returns null, or a pop { key, coin, side, usd, price, time,
-    // fresh }: fresh the first time an order reaches the minimum, not fresh (same key, new total,
-    // the newest fill's price and time) for each later fill of it.
+    // amount, fills, average, low, high, firstTime, fresh }: fresh the first time an order reaches
+    // the minimum, not fresh (same key, new totals, the newest fill's price and time) for each later
+    // fill of it.
     push(trade) {
       if (!usable(trade)) return null;
       const usd = trade.price * trade.size;
@@ -77,9 +112,24 @@ export function createWhaleTracker({ minUsd = 100000 } = {}) {
       if (order === undefined) {
         alone += id === null ? 1 : 0;
         const key = id === null ? `${trade.id} #${alone}` : id;
-        order = { key, coin: trade.id, side: trade.side, usd: 0, popped: false };
+        order = {
+          key,
+          coin: trade.id,
+          side: trade.side,
+          usd: 0,
+          amount: 0,
+          fills: 0,
+          low: trade.price,
+          high: trade.price,
+          firstTime: trade.time,
+          popped: false,
+        };
       }
       order.usd += usd;
+      order.amount += trade.size;
+      order.fills += 1;
+      order.low = Math.min(order.low, trade.price);
+      order.high = Math.max(order.high, trade.price);
       order.price = trade.price;
       order.time = trade.time;
       if (id !== null) remember(id, order);
@@ -153,13 +203,24 @@ export function createWhalePops({ options, show, play, now = () => Date.now(), l
   };
 }
 
-// A circle's diameter in px: POP_MIN_PX at the minimum, POP_MAX_PX at ten times it, on a
-// square-root scale between (so area grows with dollars), clamped at both ends. A pop below the
-// current minimum (it was raised later) is the smallest size.
-export function popDiameter(usd, minUsd) {
-  if (!isPositive(usd) || !isPositive(minUsd)) return POP_MIN_PX;
+// Where an order sits between the minimum (0) and ten times it (1), on a square-root scale (so area
+// grows with dollars), clamped at both ends. A pop below the current minimum (it was raised later),
+// or anything that is not a size, is 0.
+function sizeStep(usd, minUsd) {
+  if (!isPositive(usd) || !isPositive(minUsd)) return 0;
   const step = (Math.sqrt(usd / minUsd) - 1) / (Math.sqrt(10) - 1);
-  return POP_MIN_PX + (POP_MAX_PX - POP_MIN_PX) * Math.min(1, Math.max(0, step));
+  return Math.min(1, Math.max(0, step));
+}
+
+// A fresh circle's diameter in px: POP_MIN_PX at the minimum, POP_MAX_PX at ten times it.
+export function popDiameter(usd, minUsd) {
+  return POP_MIN_PX + (POP_MAX_PX - POP_MIN_PX) * sizeStep(usd, minUsd);
+}
+
+// A settled bubble's diameter in px: POP_DOT_PX at the minimum, POP_DOT_MAX_PX at ten times it, so
+// a big order still looks bigger once it has settled.
+export function settledDiameter(usd, minUsd) {
+  return POP_DOT_PX + (POP_DOT_MAX_PX - POP_DOT_PX) * sizeStep(usd, minUsd);
 }
 
 // The drawn bar that holds a time in ms: the last bar whose time (seconds) * 1000 is at or before
@@ -204,4 +265,86 @@ export function hiddenPopLabels(pops) {
     }
   }
   return hidden;
+}
+
+// The bubble the pointer is on: `pointer` { x, y } in the pane (null: not over it), `bubbles`
+// [{ key, x, y, radius }] the placed ones, `current` the key hovered so far. A bubble is in reach
+// within its radius and never less than POP_HIT_MIN_PX from its centre; the current one keeps the
+// hover POP_HIT_SLACK_PX further. Of those in reach the nearest centre wins, a tie going to the later
+// one in the list (drawn on top). Returns its key, or null.
+export function hoveredPop(pointer, bubbles, current = null) {
+  if (pointer === null || typeof pointer !== 'object' || !isTime(pointer.x) || !isTime(pointer.y)) return null;
+  let best = null;
+  let bestDistance = Infinity;
+  for (const bubble of Array.isArray(bubbles) ? bubbles : []) {
+    if (bubble === null || typeof bubble !== 'object') continue;
+    const { key, x, y, radius } = bubble;
+    if (typeof key !== 'string' || !isTime(x) || !isTime(y) || !isTime(radius)) continue;
+    const reach = Math.max(radius, POP_HIT_MIN_PX) + (key === current ? POP_HIT_SLACK_PX : 0);
+    const distance = Math.hypot(pointer.x - x, pointer.y - y);
+    if (distance > reach || distance > bestDistance) continue;
+    best = key;
+    bestDistance = distance;
+  }
+  return best;
+}
+
+// The hover card's top left corner in the pane, beside a bubble at x, y whose drawn (lifted) radius
+// is `radius`: right of it when the card fits there, else left of it when it fits there, else on
+// the roomier side, held inside the plot. Vertically centred on the bubble, shifted to stay inside
+// the plot (from the top when it is taller than the plot). Beside it, it never covers the bubble
+// unless the plot is too narrow for either side. Null for a position that is not a number.
+export function placePopCard({ x, y, radius, width, height, paneWidth, paneHeight, gap = POP_CARD_GAP, inset = POP_CARD_INSET }) {
+  if (![x, y, radius, width, height, paneWidth, paneHeight].every(isTime)) return null;
+  const rightLeft = x + radius + gap;
+  const leftLeft = x - radius - gap - width;
+  const rightRoom = paneWidth - inset - rightLeft;
+  const leftRoom = x - radius - gap - inset;
+  let side;
+  if (rightRoom >= width) side = 'right';
+  else if (leftLeft >= inset) side = 'left';
+  else side = rightRoom >= leftRoom ? 'right' : 'left';
+  const wanted = side === 'right' ? rightLeft : leftLeft;
+  const left = Math.max(inset, Math.min(wanted, paneWidth - inset - width));
+  const top = Math.max(inset, Math.min(y - height / 2, paneHeight - inset - height));
+  return { left, top, side };
+}
+
+// Whether a bubble's circle ({ x, y, radius }), grown by `margin`, touches a box ({ left, top, right,
+// bottom }): the chart's hover price tag, which a hovered bubble at the newest bar can reach.
+export function popMeetsBox(bubble, box, margin = 3) {
+  if (bubble === null || typeof bubble !== 'object' || box === null || typeof box !== 'object') return false;
+  const { x, y, radius } = bubble;
+  if (![x, y, radius, box.left, box.top, box.right, box.bottom].every(isTime)) return false;
+  const nearestX = Math.min(Math.max(x, box.left), box.right);
+  const nearestY = Math.min(Math.max(y, box.top), box.bottom);
+  return Math.hypot(x - nearestX, y - nearestY) <= radius + margin;
+}
+
+// What the hover card says about a pop, each line as text: the side, the exact dollars, the coin
+// amount with `symbol` (else the id's first part), the price (the average for several fills), the
+// range swept and the fills (null for one fill), the order's time (its first fill, local, with the
+// date when it is not `now`'s day) and what it was.
+export function popCard(pop, { symbol, now } = {}) {
+  const sell = pop.side === 'sell';
+  const coinSymbol = typeof symbol === 'string' && symbol !== '' ? symbol : String(pop.coin).split('-')[0];
+  const fills = Number.isInteger(pop.fills) && pop.fills > 0 ? pop.fills : 1;
+  const average = isPositive(pop.average) ? pop.average : pop.price;
+  let swept = null;
+  if (fills > 1) {
+    const low = formatPrice(pop.low);
+    const high = formatPrice(pop.high);
+    swept = low === high ? `${fills} fills · one price` : `${fills} fills · ${low} to ${high}`;
+  }
+  return {
+    side: sell ? 'sell' : 'buy',
+    sideText: sell ? 'Sell' : 'Buy',
+    usd: formatUsdWhole(pop.usd),
+    amount: formatCoinAmount(isPositive(pop.amount) ? pop.amount : pop.usd / pop.price, average, coinSymbol),
+    priceLabel: fills > 1 ? 'Avg price' : 'Price',
+    price: formatPrice(average),
+    swept,
+    time: formatWhen(isTime(pop.firstTime) ? pop.firstTime : pop.time, now),
+    note: sell ? 'Market sell on Coinbase' : 'Market buy on Coinbase',
+  };
 }

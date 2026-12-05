@@ -251,10 +251,11 @@ function buildZoomGroup(onChartControl) {
 }
 
 // The zoom readout and the ends of a zoom group: the readout shows the time the shown bars cover,
-// so it follows the size as well as the level.
-function paintZoom({ out, readout, zoomIn }, interval, zoom) {
+// so it follows the size as well as the level, and on the solo chart the newest bar's place (fewer
+// bars when it sits left of the right edge). The compare chart keeps its newest bar at the edge.
+function paintZoom({ out, readout, zoomIn }, interval, zoom, newestBar = 'right') {
   const size = intervalById(interval);
-  const span = size === null ? '' : zoomSpanLabel(size, zoom);
+  const span = size === null ? '' : zoomSpanLabel(size, zoom, newestBar);
   readout.textContent = span;
   readout.setAttribute(
     'aria-label',
@@ -586,14 +587,15 @@ export function createView({
     },
 
     // Which chips are pressed. The Binance chip is disabled for a coin without a Binance pair. The
-    // zoom readout shows the time the shown bars cover, so it follows the size as well as the level.
-    renderChartControls({ mode, interval, source, binanceEnabled, zoom = 0 }) {
+    // zoom readout shows the time the shown bars cover, so it follows the size as well as the level
+    // and the newest bar's place (option newestBar; the right edge when not given).
+    renderChartControls({ mode, interval, source, binanceEnabled, zoom = 0, newestBar = 'right' }) {
       const current = { mode, interval, source };
       for (const button of chart.chips.values()) {
         button.setAttribute('aria-pressed', String(current[button.dataset.kind] === button.dataset.value));
       }
       chart.chips.get('source:binance').disabled = !binanceEnabled;
-      paintZoom(chart.zoom, interval, zoom);
+      paintZoom(chart.zoom, interval, zoom, newestBar);
     },
 
     // `BTC-USD · Coinbase` plus a note: '', 'Loading history' or 'History unavailable, retrying'.

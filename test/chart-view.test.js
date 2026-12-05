@@ -5,7 +5,7 @@ import { TREND_COLORS, createChartView } from '../src/chart-view.js';
 import { formatClock, formatPrice, formatUsdShort } from '../src/format.js';
 import { hoverMask } from '../src/hover.js';
 import { CARET_INSET, MARK_GAP } from '../src/marks.js';
-import { POP_SETTLE_MS, popDiameter } from '../src/whales.js';
+import { POP_LIFT, POP_SETTLE_MS, placePopCard, popCard, popDiameter, settledDiameter } from '../src/whales.js';
 import { createFakeClock } from './helpers/fakes.js';
 
 const bar = (time, open, high, low, close) => ({ time, open, high, low, close });
@@ -172,9 +172,13 @@ function fakeLib() {
         chart.applied.push(next);
       },
       sizeHandlers: new Set(),
+      timeScaleApplied: [], // every timeScale().applyOptions, in order
       timeScale: () => ({
         fitContent() {
           chart.fits += 1;
+        },
+        applyOptions(next) {
+          chart.timeScaleApplied.push(next);
         },
         logicalToCoordinate: (i) => chart.scale * i + 5,
         subscribeSizeChange(handler) {
@@ -1522,6 +1526,240 @@ test('destroy stops the settle timers, and later pops do nothing', () => {
   assert.equal(popOf(canvas, 'b'), undefined);
 });
 
+test('a settled bubble keeps a little of its size: the dot size is written beside the fresh one', () => {
+  const { view, canvas } = popSetup();
+  view.setPops([pop('a', { usd: 1000000 }), pop('b', { time: 102200 })], MIN);
+  const dot = (key) => popOf(canvas, key).node.style.getPropertyValue('--pop-dot');
+  assert.equal(dot('a'), px(settledDiameter(1000000, MIN))); // 14 px
+  assert.equal(dot('b'), px(settledDiameter(MIN, MIN))); // 8 px
+});
+
+// ---- Hover over a bubble: the bubble lifts (is-hovered) and one card says what the order was.
+// Pop 'a' sits at x 15, y 500 (bar 1, price 50) with an 18 px circle; the fake lays every element
+// out at TAG's 60 x 20, the card too.
+const facts = (more = {}) => ({
+  amount: 2,
+  fills: 3,
+  average: 50,
+  low: 49.5,
+  high: 50.25,
+  firstTime: 101400,
+  ...more,
+});
+const fullPop = (key, more = {}) => pop(key, { ...facts(), ...more });
+const over = (x, y) => ({ point: { x, y }, logical: Math.round((x - 5) / 10), sourceEvent: { screenX: x, screenY: y } });
+
+function cardOf(canvas) {
+  const node = canvas.children.find((child) => child.classList.contains('chart-pop-card') && !child.removed);
+  if (node === undefined) return undefined;
+  const texts = {};
+  const walk = (element) => {
+    for (const name of [
+      'chart-pop-card-side',
+      'chart-pop-card-usd',
+      'chart-pop-card-amount',
+      'chart-pop-card-price-label',
+      'chart-pop-card-price',
+      'chart-pop-card-swept',
+      'chart-pop-card-time',
+      'chart-pop-card-note',
+    ]) {
+      if (element.classList.contains(name)) texts[name.replace('chart-pop-card-', '')] = element.textContent;
+    }
+    for (const child of element.children ?? []) walk(child);
+  };
+  walk(node);
+  const sweptRow = (function find(element) {
+    if (element.classList.contains('chart-pop-card-swept-row')) return element;
+    for (const child of element.children ?? []) {
+      const found = find(child);
+      if (found !== null) return found;
+    }
+    return null;
+  })(node);
+  return {
+    node,
+    shown: node.classList.contains('is-shown'),
+    side: node.dataset.side,
+    x: node.style.getPropertyValue('--card-x'),
+    y: node.style.getPropertyValue('--card-y'),
+    texts,
+    sweptHidden: sweptRow === null ? null : sweptRow.hidden,
+  };
+}
+const hovered = (canvas) =>
+  canvas.children.filter((child) => child.classList.contains('chart-pop') && child.classList.contains('is-hovered') && !child.removed).map((child) => child.dataset.key);
+
+test('no card until a bubble is first hovered: a chart with pops and no hover adds nothing else', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a')], MIN);
+  assert.equal(cardOf(canvas), undefined);
+  send(chart, over(400, 100)); // the pointer on bare chart
+  frame();
+  assert.equal(cardOf(canvas), undefined);
+  assert.deepEqual(hovered(canvas), []);
+});
+
+test('the pointer on a bubble lifts it and shows the card beside it, with the order\'s facts', () => {
+  const { view, canvas, chart, frame, clock } = popSetup({ callbacks: { symbol: 'SOL' } });
+  view.setPops([fullPop('a')], MIN);
+  send(chart, over(18, 503));
+  frame();
+  assert.deepEqual(hovered(canvas), ['a']);
+  const card = cardOf(canvas);
+  assert.equal(card.shown, true);
+  assert.equal(card.side, 'buy');
+  const text = popCard(fullPop('a'), { symbol: 'SOL', now: clock.now() });
+  assert.deepEqual(card.texts, {
+    side: text.sideText,
+    usd: text.usd,
+    amount: text.amount,
+    'price-label': text.priceLabel,
+    price: text.price,
+    swept: text.swept,
+    time: text.time,
+    note: text.note,
+  });
+  assert.equal(card.texts.amount, '2.0 SOL'); // priced near $50: one decimal
+  assert.equal(card.sweptHidden, false);
+  const at = placePopCard({ x: 15, y: 500, radius: (18 / 2) * POP_LIFT, width: 60, height: 20, paneWidth: 1042, paneHeight: 592 });
+  assert.equal(card.x, px(at.left));
+  assert.equal(card.y, px(at.top));
+  // Hidden from screen readers, like the bubbles; after the pops, under the hover readout.
+  assert.equal(card.node.getAttribute('aria-hidden'), 'true');
+  assert.equal(popOf(canvas, 'a').node.getAttribute('aria-hidden'), 'true');
+  assert.deepEqual(canvas.children.slice(-2).map((child) => child.className), ['chart-hover-dot', 'chart-hover-tag']);
+  // The chart's own hover readout carries on under it.
+  assert.equal(canvas.classList.contains('is-hovering'), true);
+});
+
+test('one fill: no swept row', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a', { fills: 1, low: 50, high: 50 })], MIN);
+  send(chart, over(15, 500));
+  frame();
+  assert.equal(cardOf(canvas).sweptHidden, true);
+  assert.equal(cardOf(canvas).texts['price-label'], 'Price');
+});
+
+test('moving off the bubble, or out of the pane, ends the hover', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a')], MIN);
+  send(chart, over(15, 500));
+  frame();
+  send(chart, over(15, 530)); // 30 px below the centre
+  frame();
+  assert.deepEqual(hovered(canvas), []);
+  assert.equal(cardOf(canvas).shown, false);
+  send(chart, over(15, 500));
+  frame();
+  assert.equal(cardOf(canvas).shown, true);
+  send(chart, LEAVE); // at once, no frame needed
+  assert.deepEqual(hovered(canvas), []);
+  assert.equal(cardOf(canvas).shown, false);
+});
+
+test('a small settled bubble is hit within 14 px; the nearest of two wins', () => {
+  const { view, canvas, chart, frame, clock } = popSetup();
+  view.setPops([fullPop('a'), fullPop('b', { time: 102200, price: 51 })], MIN);
+  clock.advance(9000); // both settled: 8 px beads
+  send(chart, over(15 - 13, 500)); // 13 px left of a's 8 px bead
+  frame();
+  assert.deepEqual(hovered(canvas), ['a']);
+  // b sits at x 25, y 490: from (21, 494) a is 8.5 px away, b 5.7 px.
+  send(chart, over(21, 494));
+  frame();
+  assert.deepEqual(hovered(canvas), ['b']);
+  assert.equal(cardOf(canvas).texts.price, popCard(fullPop('b', { price: 51 }), {}).price);
+});
+
+test('moving from one bubble to another swaps the card\'s content at the new place, one card', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a'), fullPop('b', { time: 103100, price: 45, side: 'sell' })], MIN);
+  send(chart, over(15, 500));
+  frame();
+  const first = cardOf(canvas).node;
+  send(chart, over(35, 550));
+  frame();
+  assert.deepEqual(hovered(canvas), ['b']);
+  const card = cardOf(canvas);
+  assert.equal(card.node, first);
+  assert.equal(card.shown, true);
+  assert.equal(card.side, 'sell');
+  assert.equal(card.texts.side, 'Sell');
+  assert.equal(canvas.children.filter((child) => child.classList.contains('chart-pop-card')).length, 1);
+});
+
+test('a live order growing under the pointer updates the card in place; a pop that goes ends the hover', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a')], MIN);
+  send(chart, over(15, 500));
+  frame();
+  view.setPops([fullPop('a', { usd: 250000, amount: 5, fills: 7 })], MIN);
+  const card = cardOf(canvas);
+  assert.equal(card.shown, true);
+  assert.equal(card.texts.usd, '$250,000');
+  assert.match(card.texts.swept, /^7 fills/);
+  view.setPops([], MIN);
+  assert.equal(cardOf(canvas).shown, false);
+});
+
+test('a still pointer: a bubble that moves away under it lets go, one that moves under it takes it', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a')], MIN);
+  send(chart, over(15, 500));
+  frame();
+  chart.scale = 30; // the bars spread: the bubble moves to x 35
+  for (const handler of chart.sizeHandlers) handler();
+  assert.deepEqual(hovered(canvas), []);
+  chart.scale = 10;
+  for (const handler of chart.sizeHandlers) handler();
+  assert.deepEqual(hovered(canvas), ['a']);
+});
+
+test('the card stays inside the plot: left of a bubble near the right edge', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a')], MIN);
+  chart.pane = { width: 90, height: 592 };
+  for (const handler of chart.sizeHandlers) handler();
+  send(chart, over(15, 500));
+  frame();
+  // Right: 15 + 10.08 + 12 + 60 runs past 84; left: 15 - 10.08 - 12 - 60 is past 6. The right is roomier.
+  const at = placePopCard({ x: 15, y: 500, radius: 9 * POP_LIFT, width: 60, height: 20, paneWidth: 90, paneHeight: 592 });
+  assert.equal(cardOf(canvas).x, px(at.left));
+});
+
+// The chart's hover tag covers the price axis column (78 px in the fake) and overhangs the plot by
+// whatever it is wider (60 px in the fake: no overhang). A hovered bubble that reaches it hides the
+// tag while it is hovered; the dot and the dim stay. Pop 'a' at price 57 sits on bar 1's close, the
+// line's y under the pointer at x 15.
+test("a hovered bubble that meets the chart's hover price tag hides that tag; elsewhere the tag stays", () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a', { price: 57 })], MIN);
+  send(chart, over(15, 430));
+  frame();
+  assert.deepEqual(hovered(canvas), ['a']);
+  assert.equal(canvas.classList.contains('is-hovering'), true);
+  assert.equal(canvas.classList.contains('is-tag-covered'), false); // the tag starts at x 1042
+  chart.pane = { width: 26, height: 592 }; // the tag starts at x 26: 15 + 9 × 1.12 + 3 reaches it
+  for (const handler of chart.sizeHandlers) handler();
+  frame();
+  assert.equal(canvas.classList.contains('is-tag-covered'), true);
+  send(chart, over(15, 470)); // off the bubble: the tag comes back
+  frame();
+  assert.equal(canvas.classList.contains('is-tag-covered'), false);
+});
+
+test('destroy with a hovered bubble takes the card with the canvas', () => {
+  const { view, canvas, chart, frame } = popSetup();
+  view.setPops([fullPop('a')], MIN);
+  send(chart, over(15, 500));
+  frame();
+  view.destroy();
+  assert.equal(canvas.removed, true);
+  send(chart, over(15, 500)); // unsubscribed: nothing happens
+});
+
 // ---- Alerts: a dashed line and a tag per level, DOM over the chart. In the fake, y = 1000 - 10 *
 // price, so price 50 is at y 500 in the 1042 x 592 pane; tags are 60 x 20.
 const alert = (id, price) => ({ id, coin: 'SOL-USD', price });
@@ -1839,4 +2077,106 @@ test('after destroy setAlerts does nothing', () => {
   view.destroy();
   view.setAlerts([alert('a', 50)]);
   assert.equal(alertOf(canvas, 'a'), undefined);
+});
+
+// The newest bar's place (option newestBar): setRightOffset leaves that many bar widths of empty
+// plot after the newest bar. Lightweight Charts' fitContent fits the bars and that space to the
+// width, and keeps the space when a bar is appended; both charts get the same, so they keep one time
+// scale.
+const offsetsOf = (chart) => chart.timeScaleApplied.map((options) => options.rightOffset);
+
+test('setRightOffset gives both charts the space and fits each again at once', () => {
+  const { lib, view, chart } = setup();
+  const grid = gridOf(lib);
+  view.setMode('line');
+  view.setBars(BARS);
+  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  view.setRightOffset(150);
+  assert.deepEqual(offsetsOf(chart), [150]);
+  assert.deepEqual(offsetsOf(grid), [150]);
+  assert.deepEqual([chart.fits, grid.fits], [shownFits + 1, gridFits + 1]);
+  // Bars drawn later fit with the space the library keeps: it is not sent again.
+  view.setBars([...BARS, bar(102, 12, 14, 11, 13)]);
+  assert.deepEqual([chart.fits, grid.fits], [shownFits + 2, gridFits + 2]);
+  assert.deepEqual(offsetsOf(chart), [150]);
+});
+
+test('the space asked for before any bars is set, and the first bars fit with it', () => {
+  const { lib, view, chart } = setup();
+  view.setRightOffset(60);
+  assert.deepEqual(offsetsOf(chart), [60]);
+  assert.deepEqual(offsetsOf(gridOf(lib)), [60]);
+  assert.equal(chart.fits, 0); // nothing to fit yet
+  view.setMode('candles');
+  view.setBars(BARS);
+  assert.equal(chart.fits, 2);
+});
+
+test('the same space again changes nothing; a bad one is none', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  view.setBars(BARS);
+  view.setRightOffset(0); // the library's own default: nothing to change
+  assert.deepEqual(offsetsOf(chart), []);
+  view.setRightOffset(12.5);
+  const fits = chart.fits;
+  view.setRightOffset(12.5);
+  assert.equal(chart.fits, fits);
+  for (const bad of [-1, Number.NaN, Infinity, '5', null, undefined]) view.setRightOffset(bad);
+  assert.deepEqual(offsetsOf(chart), [12.5, 0]);
+});
+
+test('the space stays through a mode swap and a new size, which only fit again', () => {
+  const { lib, view, chart } = setup();
+  const grid = gridOf(lib);
+  view.setMode('line');
+  view.setBars(BARS);
+  view.setRightOffset(30);
+  const fits = chart.fits;
+  view.setMode('candles');
+  for (const handler of chart.sizeHandlers) handler();
+  for (const handler of grid.sizeHandlers) handler();
+  assert.equal(chart.fits, fits + 2);
+  assert.deepEqual(offsetsOf(chart), [30]);
+  assert.deepEqual(offsetsOf(grid), [30]);
+});
+
+test('a new space places the overlays and the hover readout again', () => {
+  const { view, chart, canvas, frame } = setup({ box: TAG });
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setHighLow(true);
+  send(chart, pointer(1));
+  frame();
+  const before = markOf(canvas, 'high').caret;
+  const hoverY = readout(canvas).y; // the line's dot keeps the pointer's x and moves along the line
+  chart.scale = 5; // the bars moved: the space after them changed their spacing
+  view.setRightOffset(20);
+  assert.notEqual(markOf(canvas, 'high').caret, before);
+  frame();
+  assert.notEqual(readout(canvas).y, hoverY);
+});
+
+test('in the empty space right of the newest bar the readout stays on the newest bar, and a double-click asks for that height\'s price', () => {
+  const requested = [];
+  const { view, chart, canvas, frame } = setup({ callbacks: { onAlertRequest: (price) => requested.push(price) } });
+  view.setMode('line');
+  view.setRightOffset(100);
+  view.setBars(at(100, 104)); // bars at x 5 to 45, then empty plot
+  send(chart, { point: { x: 700, y: 300 }, logical: 69, sourceEvent: { screenX: 700, screenY: 300 } });
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).text], ['45px', formatPrice(15)]);
+  view.setMode('candles');
+  send(chart, { point: { x: 701, y: 300 }, logical: 69, sourceEvent: { screenX: 701, screenY: 300 } });
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).text], ['45px', formatPrice(15)]);
+  for (const handler of chart.dblHandlers) handler({ point: { x: 700, y: 436.17 } });
+  assert.deepEqual(requested, [56.38]);
+});
+
+test('after destroy setRightOffset does nothing', () => {
+  const { view, chart } = setup();
+  view.destroy();
+  view.setRightOffset(40);
+  assert.deepEqual(offsetsOf(chart), []);
 });
