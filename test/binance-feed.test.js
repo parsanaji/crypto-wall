@@ -52,7 +52,9 @@ test('trades for its symbol go to onTrade, and the first message reports live', 
   startLive(context);
   context.sockets[0].message({ ...TRADE, data: { ...TRADE.data, s: 'SOLUSDT' } });
   context.sockets[0].message('not json');
-  assert.deepEqual(context.trades, [{ kind: 'trade', symbol: 'BTCUSDT', price: 83675.1, time: 1792000000120 }]);
+  assert.deepEqual(context.trades, [
+    { kind: 'trade', symbol: 'BTCUSDT', price: 83675.1, time: 1792000000120, size: 0.001, side: 'sell', taker: null },
+  ]);
   assert.deepEqual(context.states, ['connecting', 'live']);
 });
 

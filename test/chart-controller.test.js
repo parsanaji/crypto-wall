@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { averageLines, newestAverages } from '../src/averages.js';
 import { ADVANCE_EVERY_MS, HISTORY_TIMEOUT_MS, createChartController } from '../src/chart-controller.js';
 import { createFakeClock } from './helpers/fakes.js';
 
@@ -12,14 +13,14 @@ const trade = (offsetMs, price) => ({ kind: 'trade', id: 'BTC-USD', price, time:
 // Lets resolved or rejected history promises run their handlers.
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-function fakeView() {
+function fakeView({ averages = false, loading = false } = {}) {
   const calls = [];
   const record =
     (name) =>
     (...args) => {
       calls.push([name, ...args]);
     };
-  return {
+  const view = {
     calls,
     named: (name) => calls.filter((call) => call[0] === name),
     setMode: record('setMode'),
@@ -29,11 +30,26 @@ function fakeView() {
     setDim: record('setDim'),
     destroy: record('destroy'),
   };
+  // The solo chart's view also draws the averages; the row lines' sparkline view does not.
+  if (averages) {
+    view.setAverageLines = record('setAverageLines');
+    view.updateAverageLines = record('updateAverageLines');
+  }
+  // The solo and compare charts hear when history is loading, to keep a half-drawn chart hidden.
+  if (loading) view.setLoading = record('setLoading');
+  return view;
 }
 
-function setup({ coin = BTC, prefs = LINE_1S, withBinance = true, feedState = 'live' } = {}) {
+function setup({
+  coin = BTC,
+  prefs = LINE_1S,
+  withBinance = true,
+  feedState = 'live',
+  withAverages = false,
+  withLoading = false,
+} = {}) {
   const clock = createFakeClock();
-  const view = fakeView();
+  const view = fakeView({ averages: withAverages, loading: withLoading });
   const loads = [];
   const labels = [];
   const binance = [];
@@ -443,4 +459,147 @@ test('live trades still fold when this clock runs ahead of the exchange', async 
     flat(S0, 104),
     flat(S0 + 1, 105),
   ]);
+});
+
+// Averages: computed over every bar the series holds, drawn for the bars in view.
+const lines = (bars, shown) => {
+  const { fast, slow } = averageLines(bars, shown);
+  return { fast, slow };
+};
+const rising = (count) => Array.from({ length: count }, (_, index) => flat(S0 - count + 1 + index, 100 + index));
+
+test('averages stay off until asked for', async () => {
+  const context = setup({ withAverages: true });
+  await loaded(context, history(50));
+  context.controller.pushTrade(trade(200, 500));
+  context.runFrames();
+  assert.deepEqual(context.view.named('setAverageLines'), []);
+  assert.deepEqual(context.view.named('updateAverageLines'), []);
+});
+
+test('a view that cannot draw averages is never asked to', async () => {
+  const context = setup(); // like the row lines' sparkline view
+  context.controller.setAverages(true);
+  await loaded(context, history(50));
+  context.controller.pushTrade(trade(200, 500));
+  assert.doesNotThrow(() => context.runFrames());
+  context.controller.setAverages(false);
+  assert.equal(context.view.calls.some(([name]) => name.includes('Average')), false);
+});
+
+test('turned on, each full redraw sends both averages for the drawn bars, warmed up on every bar held', async () => {
+  const context = setup({ withAverages: true, prefs: { ...LINE_1S, zoom: 3 } });
+  const bars = history(700);
+  await loaded(context, bars);
+  const before = context.view.calls.length;
+  context.controller.setAverages(true);
+  context.runFrames();
+  // The bars first, then the averages for exactly those bars.
+  assert.deepEqual(context.view.calls.slice(before), [
+    ['setBars', bars.slice(-120)],
+    ['setAverageLines', lines(bars, 120)],
+  ]);
+  const sent = context.view.named('setAverageLines').at(-1)[1];
+  assert.equal(sent.fast.length, 120);
+  assert.deepEqual(sent.fast.map((point) => point.time), bars.slice(-120).map((bar) => bar.time));
+  // Warmed up: not the same as averages started at the first bar drawn.
+  assert.notDeepEqual(sent.slow, lines(bars.slice(-120)).slow);
+});
+
+test('when only the newest bar changed, only the newest points are sent', async () => {
+  const context = setup({ withAverages: true });
+  const bars = rising(30);
+  await loaded(context, bars);
+  context.controller.setAverages(true);
+  context.runFrames();
+  const before = context.view.calls.length;
+  context.controller.pushTrade(trade(200, 150)); // the bar at S0 closes at 150 now
+  context.runFrames();
+  const changed = { ...bars.at(-1), high: 150, close: 150 };
+  const full = averageLines([...bars.slice(0, -1), changed]);
+  assert.deepEqual(context.view.calls.slice(before), [
+    ['updateLast', changed],
+    ['updateAverageLines', { fast: full.fast.at(-1), slow: full.slow.at(-1) }],
+  ]);
+  assert.deepEqual(context.view.named('updateAverageLines').at(-1)[1], newestAverages(averageLines(bars).before, changed));
+});
+
+test('a new bar redraws the averages in full', async () => {
+  const context = setup({ withAverages: true });
+  const bars = rising(30);
+  await loaded(context, bars);
+  context.controller.setAverages(true);
+  context.runFrames();
+  context.controller.pushTrade(trade(1200, 140));
+  context.runFrames();
+  const drawn = context.view.named('setBars').at(-1)[1];
+  assert.equal(drawn.length, 31);
+  assert.deepEqual(context.view.named('setAverageLines').at(-1)[1], lines(drawn));
+});
+
+test('turning averages off takes them away at once, and later redraws send none', async () => {
+  const context = setup({ withAverages: true });
+  await loaded(context, rising(30));
+  context.controller.setAverages(true);
+  context.runFrames();
+  context.controller.setAverages(false);
+  assert.deepEqual(context.view.calls.at(-1), ['setAverageLines', null]);
+  const count = context.view.calls.length;
+  context.controller.pushTrade(trade(200, 150));
+  context.controller.pushTrade(trade(1200, 150));
+  context.runFrames();
+  assert.equal(context.view.calls.slice(count).some(([name]) => name.includes('Average')), false);
+  context.controller.setAverages(false); // already off: nothing
+  assert.equal(context.view.named('setAverageLines').length, 2);
+});
+
+test('the averages stay on through a mode swap, a size change and a zoom', async () => {
+  const context = setup({ withAverages: true });
+  const bars = history(700);
+  await loaded(context, bars);
+  context.controller.setAverages(true);
+  context.controller.setAverages(true); // already on: one redraw
+  context.runFrames();
+  assert.equal(context.view.named('setAverageLines').length, 1);
+  context.controller.setMode('candles');
+  context.runFrames();
+  assert.deepEqual(context.view.calls.slice(-2).map(([name]) => name), ['setBars', 'setAverageLines']);
+  context.controller.setZoom(4);
+  context.runFrames();
+  assert.deepEqual(context.view.named('setAverageLines').at(-1)[1], lines(bars, 60));
+  context.controller.setInterval('1m');
+  context.runFrames();
+  assert.deepEqual(context.view.named('setAverageLines').at(-1)[1], { fast: [], slow: [] }); // the new series is empty so far
+});
+
+test('after destroy, setAverages does nothing', () => {
+  const context = setup({ withAverages: true });
+  context.controller.destroy();
+  context.controller.setAverages(true);
+  context.runFrames();
+  assert.deepEqual(context.view.named('setAverageLines'), []);
+});
+
+// The renderer's optional setLoading: true while history for the shown series is loading, so the
+// chart can hold its drawing back until the history is there (chart-view.js fades it in then).
+test('a renderer that asks hears when history loads, arrives or fails', async () => {
+  const context = setup({ withLoading: true });
+  const { controller, loads, view } = context;
+  assert.deepEqual(view.named('setLoading'), [['setLoading', true]]);
+  await loaded(context, [flat(S0, 100)]);
+  assert.deepEqual(view.named('setLoading'), [
+    ['setLoading', true],
+    ['setLoading', false],
+  ]);
+  controller.setInterval('1m');
+  assert.deepEqual(view.named('setLoading').at(-1), ['setLoading', true]);
+  loads[1].reject(new Error('HTTP 503'));
+  await settle();
+  assert.deepEqual(view.named('setLoading').at(-1), ['setLoading', false]);
+});
+
+test('a renderer without setLoading is never asked', async () => {
+  const context = setup();
+  await loaded(context, [flat(S0, 100)]);
+  assert.equal(context.view.calls.some((call) => call[0] === 'setLoading'), false);
 });

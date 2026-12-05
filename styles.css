@@ -19,6 +19,9 @@
   --radius: 28px;
   --glow-strength: 30%;
   --glow-flat: #8e949e; /* 24h change flat or not known yet */
+  /* The averages' lines (chart-view.js AVERAGE_COLORS draws them; these color the legend). */
+  --ema-fast: #fbbf24;
+  --ema-slow: #a78bfa;
 
   --gap: clamp(10px, 1.6vmin, 20px);
   --stale-opacity: 0.55;
@@ -37,6 +40,19 @@
   --tint-in: 100ms;
   --tint-out: 400ms;
   --dur-trend: 600ms;
+  --dur-pulse: 2400ms; /* a big-move pulse; view.js removes data-pulse after the same time */
+
+  /* Transitions between the wall, one coin and compare (transitions.js, the Transitions section). */
+  --vt-move: 420ms; /* morph: every group's move and size */
+  --vt-root-out: 160ms; /* morph to one coin: the rest of the wall leaves */
+  --vt-root-in: 260ms; /* morph back to the wall: the rest of the wall arrives… */
+  --vt-root-in-delay: 140ms; /* …from here */
+  --vt-swap-out: 120ms; /* a part whose layout changes: the old look leaves… */
+  --vt-swap-in: 220ms; /* …then the new one comes in */
+  --vt-chart-out: 120ms; /* morph back: the chart area leaves */
+  --vt-fade-out: 140ms; /* fade: the old screen leaves… */
+  --vt-fade-in: 260ms; /* …the new one arrives… */
+  --vt-fade-in-delay: 90ms; /* …from here */
 }
 
 /* Registered so the glow can crossfade when the 24h direction changes. The initial value repeats
@@ -195,18 +211,35 @@ body {
   line-height: 1;
 }
 
+/* The symbol and the name, one tight box on the head line (the solo morph moves it as one piece).
+   It shrinks like the name did, so a long name still ends in an ellipsis before the live dot. */
+.title {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+  min-width: 0;
+}
+
 .symbol {
+  flex: none;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
 
+/* A name picked on the page can be long (up to 40 characters): it is cut with an ellipsis rather
+   than pushing the live dot out of the panel. The default coins' names always fit. */
 .name {
+  min-width: 0;
+  overflow: hidden;
   color: var(--text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Live dot: neutral while connecting, green when live and this coin's price is fresh, amber otherwise. */
 .dot {
   position: relative;
+  flex: none;
   width: 0.55em;
   height: 0.55em;
   margin-left: auto;
@@ -222,6 +255,60 @@ body {
 .wall[data-state='reconnecting'] .dot,
 .wall[data-state='stopped'] .dot {
   background: var(--warning);
+}
+
+/* ---- Whale chip (feature pack 6). view.js shows `Buy $1.2M` or `Sell $1.2M` by the coin's name
+   for 6 s (is-shown, data-side). The slot has no width and the chip is laid over the empty head line
+   right of it, so showing it never moves the name or the live dot. Stacked rows only: the solo
+   chart shows the pops itself. ---- */
+.whale-slot {
+  position: relative;
+  align-self: stretch;
+  width: 0;
+}
+
+.whale-chip {
+  --whale-color: var(--text-dim);
+  position: absolute;
+  top: 50%;
+  left: 0;
+  padding: 0.25em 0.6em;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--whale-color) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--whale-color) 35%, transparent);
+  color: var(--whale-color);
+  font-size: max(11px, 0.55em);
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  translate: 0 -50%;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--ease-exit),
+    visibility 0s linear var(--dur-exit);
+}
+
+.whale-chip[data-side='buy'] {
+  --whale-color: var(--up);
+}
+
+.whale-chip[data-side='sell'] {
+  --whale-color: var(--down);
+}
+
+.whale-chip.is-shown {
+  visibility: visible;
+  opacity: 1;
+  transition:
+    opacity var(--dur-small) var(--ease-enter-soft),
+    visibility 0s;
+}
+
+.wall[data-solo] .whale-chip {
+  display: none;
 }
 
 /* The price row. Character cells have fixed widths (see format.js), so the font size that fits
@@ -309,6 +396,168 @@ body {
   text-transform: uppercase;
 }
 
+/* ---- Stats column (feature pack 8 and 9). The side column holds the 24h change and, under it,
+   one line per stat that is on (view.js renderStat; stats.js says what a line holds). With no line
+   the stats are hidden and the side column is exactly the change, so the wall looks as before. ---- */
+.quote-side {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--price-size) * 0.07);
+  min-width: 0;
+}
+
+/* Nothing in it (no change yet, no stats): out of the layout, flex gap and all. */
+.quote-side:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+/* The lines share one grid, so the tracks line up: label, start text, track, end text. The font is
+   the change label's size, shrunk only when the room right of the price is too small for a line
+   (about 23 em with a six-figure price), so a line never runs past the panel. */
+.stats {
+  --stats-room: calc(100cqw - 2 * var(--pad) - (var(--price-em) + 0.25) * var(--price-size));
+  display: grid;
+  grid-template-columns: auto auto minmax(2.5em, 6em) auto;
+  align-items: center;
+  gap: 0.4em 0.6em;
+  font-size: max(0px, min(calc(var(--price-size) * 0.12), calc(var(--stats-room) / 23)));
+  font-weight: 500;
+  line-height: 1.15;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.stats[hidden] {
+  display: none;
+}
+
+/* A coin Coinbase does not list (view.js renderUnlisted): one dim note where the 24h change would
+   be, beside the empty price, in the stats lines' size; it wraps rather than run past the panel. */
+.row-note {
+  max-width: 18em;
+  font-size: max(12px, calc(var(--price-size) * 0.12));
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text-dim);
+  white-space: normal;
+}
+
+.stat {
+  display: contents;
+}
+
+/* A line that is turned on fades in rather than popping in (its box is `contents`, so its parts do). */
+.stat > * {
+  animation: first-in var(--dur-small) var(--ease-enter-soft) backwards;
+}
+
+.stat-label {
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.stat-start {
+  text-align: right;
+}
+
+.stat-track {
+  position: relative;
+  height: 0.4em;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.stat-mark {
+  position: absolute;
+}
+
+.stat-track.is-empty .stat-mark {
+  display: none;
+}
+
+/* A text-only line (no track): its text takes the rest of the line. */
+.stat[data-track='none'] .stat-start {
+  grid-column: 2 / -1;
+  text-align: left;
+}
+
+.stat[data-track='none'] .stat-track,
+.stat[data-track='none'] .stat-end {
+  display: none;
+}
+
+/* Day range: a thin line between the low and the high, with end ticks and a dot at the price. */
+.stat[data-track='dot'] .stat-track {
+  height: 2px;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.stat[data-track='dot'] .stat-track::before,
+.stat[data-track='dot'] .stat-track::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 0.6em;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.3);
+  translate: 0 -50%;
+}
+
+.stat[data-track='dot'] .stat-track::before {
+  left: 0;
+}
+
+.stat[data-track='dot'] .stat-track::after {
+  right: 0;
+}
+
+.stat[data-track='dot'] .stat-mark {
+  top: 50%;
+  left: calc(var(--at) * 100%);
+  width: 0.62em;
+  height: 0.62em;
+  border-radius: 50%;
+  background: var(--text);
+  translate: -50% -50%;
+  transition: left var(--dur-small) var(--ease-enter-soft);
+}
+
+/* Pressure: green for taker buys from the left, red for taker sells after it, a dark hairline
+   between them. An empty track (no trade in the last minute) is the plain grey track. */
+.stat[data-track='split'] .stat-track {
+  overflow: hidden;
+  background: color-mix(in srgb, var(--down) 85%, transparent);
+}
+
+.stat[data-track='split'] .stat-track.is-empty {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.stat[data-track='split'] .stat-mark {
+  inset: 0 auto 0 0;
+  width: calc(var(--at) * 100%);
+  background: color-mix(in srgb, var(--up) 85%, transparent);
+  box-shadow: 0.12em 0 0 rgba(7, 8, 10, 0.9);
+  transition: width var(--dur-move) var(--ease-enter-soft);
+}
+
+/* One coin on the wall, not solo (data-rows from view.js): the row fills the screen and the price is
+   sized by the width, so the room right of it (about 1.25 of its size) shrinks the stats lines far
+   below the 24h change. While a stats line shows, the side column gets the room solo mode gives it:
+   2.75 of the price, so the lines come out at 0.12 of the price, as in solo. The price gives up
+   about a sixth of its size for it; with no stats line the row is as before. */
+.wall[data-rows='1']:not([data-solo]) .quote:has(> .quote-side > .stats:not([hidden])) {
+  --change-em: 3;
+}
+
+/* Short stacked rows: the 24h change's 14 px floor would let the column outgrow the price. */
+@container (max-height: 170px) {
+  .stats {
+    display: none;
+  }
+}
+
 /* Narrow panels: the change moves under the price, so the price can be bigger. Solo mode keeps the
    change beside the price at any width (see the Solo chart section). */
 @container (max-width: 760px) {
@@ -324,6 +573,18 @@ body {
     flex-direction: row;
     align-items: baseline;
     gap: 0.5em;
+  }
+
+  /* The stats sit under the change, below the price, so the whole width is theirs. */
+  .stats {
+    --stats-room: calc(100cqw - 2 * var(--pad));
+  }
+}
+
+/* A short narrow panel has no height to spare under the price. */
+@container (max-width: 760px) and (max-height: 200px) {
+  .stats {
+    display: none;
   }
 }
 
@@ -451,9 +712,86 @@ body {
   }
 }
 
-/* Solo mode (View Transitions): the clicked panel and its price morph to their new place.
-   Panels that leave fade out fast and accelerating; panels that return fade in once the hero
-   is under way. Nothing bounces: these carry text. */
+/* Big-move pulse (feature pack 7): view.js sets data-pulse on the row for --dur-pulse. A second
+   light, laid over the 24h glow as its ::after, swells three times in the move's color, so the
+   glow's own --glow-color and its 24h crossfade are never touched; it drifts with the glow. The
+   panel's border lights in the same color for the whole pulse, then both are back to the 24h look. */
+.row[data-pulse='up'] {
+  --pulse-color: var(--up);
+}
+
+.row[data-pulse='down'] {
+  --pulse-color: var(--down);
+}
+
+.glow::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    ellipse 50% 70% at 30% 55%,
+    color-mix(in srgb, var(--pulse-color, var(--glow-flat)) 55%, transparent),
+    transparent 70%
+  );
+  opacity: 0;
+}
+
+.row[data-pulse] .glow::after {
+  animation: pulse-swell var(--dur-pulse) ease-in-out both;
+}
+
+@keyframes pulse-swell {
+  0% {
+    opacity: 0;
+    scale: 1;
+  }
+
+  14%,
+  46%,
+  78% {
+    opacity: 1;
+    scale: 1.06;
+  }
+
+  30%,
+  62% {
+    opacity: 0.3;
+    scale: 1;
+  }
+
+  100% {
+    opacity: 0;
+    scale: 1;
+  }
+}
+
+.row[data-pulse] .panel {
+  animation: pulse-border var(--dur-pulse) var(--ease-enter-soft) both;
+}
+
+@keyframes pulse-border {
+  0%,
+  100% {
+    border-color: var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+  }
+
+  10%,
+  82% {
+    border-color: color-mix(in srgb, var(--pulse-color) 75%, transparent);
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      0 0 0 1px color-mix(in srgb, var(--pulse-color) 30%, transparent),
+      0 0 32px color-mix(in srgb, var(--pulse-color) 22%, transparent);
+  }
+}
+
+/* ---- Transitions (View Transitions). transitions.js marks the page for the kind of change while
+   it runs: data-vt="morph" (the stacked wall to one coin, data-vt-to="solo", or back, "wall") with
+   data-vt-morph on that coin's row, or data-vt="fade" (compare on or off, one coin to another).
+   Names exist only under these marks, so the settled page has none. Nothing bounces: these carry
+   text. ---- */
 ::view-transition {
   pointer-events: none;
 }
@@ -461,25 +799,243 @@ body {
 ::view-transition-group(*),
 ::view-transition-old(*),
 ::view-transition-new(*) {
-  animation-duration: var(--dur-move);
+  animation-duration: var(--vt-move);
   animation-timing-function: var(--ease-enter-soft);
 }
 
-/* Panel snapshots are cropped, not stretched, while the panel grows or shrinks. */
-::view-transition-old(.panel),
-::view-transition-new(.panel) {
-  height: 100%;
-  object-fit: none;
-  object-position: left top;
-  overflow: clip;
+/* Fade: no panel is named, so the whole screen is one image, its glass blurred as on the page. The
+   old screen leaves fast, mostly in its first half, so it is nearly gone when the new one starts to
+   arrive (decelerating, rising from 98.5%): two screens never show at once. No plus-lighter: the
+   two images do not show the same things. */
+:root[data-vt='fade']::view-transition-old(root) {
+  mix-blend-mode: normal;
+  animation: vt-out var(--vt-fade-out) var(--ease-enter-soft) both;
 }
 
-::view-transition-old(*):only-child {
-  animation: vt-out var(--dur-exit) var(--ease-exit) both;
+:root[data-vt='fade']::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation: vt-rise var(--vt-fade-in) var(--ease-enter-soft) var(--vt-fade-in-delay) both;
 }
 
-::view-transition-new(*):only-child {
-  animation: vt-in var(--dur-small) var(--ease-enter-soft) 120ms both;
+/* Morph: the coin's own parts are named, each moving and scaling from its old place and size to
+   the new one as one image. The rest of the wall (the other rows and every glow) is the root image. */
+:root[data-vt='morph'] .row[data-vt-morph] > .panel {
+  view-transition-name: vt-panel;
+}
+
+:root[data-vt='morph'] .row[data-vt-morph] .title {
+  view-transition-name: vt-title;
+}
+
+:root[data-vt='morph'] .row[data-vt-morph] .dot {
+  view-transition-name: vt-dot;
+}
+
+:root[data-vt='morph'] .row[data-vt-morph] .price {
+  view-transition-name: vt-price;
+}
+
+:root[data-vt='morph'] .row[data-vt-morph] .quote-side {
+  view-transition-name: vt-side;
+}
+
+:root[data-vt='morph'] .row[data-vt-morph] .row-line {
+  view-transition-name: vt-line;
+}
+
+:root[data-vt='morph'] .row[data-vt-morph] > .chart {
+  view-transition-name: vt-chart;
+}
+
+/* The glass. The browser hands a named element's backdrop-filter to its group, so the group is the
+   glass: the panel's fill, border, corner radius and highlight drawn on a box whose width and height
+   follow the panel's on every frame. The panel's own images (that glass, unrounded) stay hidden. */
+::view-transition-group(vt-panel) {
+  box-sizing: border-box;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+}
+
+/* The pointer rests on the panel it pressed: the hover fill, as the panel will have once it shows. */
+:root:has(.row[data-vt-morph] > .panel:hover)::view-transition-group(vt-panel) {
+  background: var(--glass-fill-hover);
+}
+
+::view-transition-old(vt-panel),
+::view-transition-new(vt-panel) {
+  opacity: 0;
+  animation: none;
+}
+
+/* The name line, the dot and the price look the same at both sizes, so their two images cross-fade
+   (plus-lighter, linear, so the sum stays whole) — briefly, so a price tick during the move never
+   shows two prices for long, and while the sharper image is the bigger one: early on the way to one
+   coin (the small old image would be blown up), late on the way back (the small new one would be). */
+::view-transition-old(vt-title),
+::view-transition-old(vt-dot),
+::view-transition-old(vt-price) {
+  mix-blend-mode: plus-lighter;
+  animation: vt-out var(--vt-swap-out) linear both;
+}
+
+::view-transition-new(vt-title),
+::view-transition-new(vt-dot),
+::view-transition-new(vt-price) {
+  mix-blend-mode: plus-lighter;
+  animation: vt-in var(--vt-swap-out) linear both;
+}
+
+:root[data-vt-to='wall']::view-transition-old(vt-title),
+:root[data-vt-to='wall']::view-transition-old(vt-dot),
+:root[data-vt-to='wall']::view-transition-old(vt-price),
+:root[data-vt-to='wall']::view-transition-new(vt-title),
+:root[data-vt-to='wall']::view-transition-new(vt-dot),
+:root[data-vt-to='wall']::view-transition-new(vt-price) {
+  animation-delay: var(--vt-swap-in);
+}
+
+/* The side column (the 24h change and the stats lines) can change its inner layout between a
+   stacked row and one coin: the old look leaves before the new one comes in, inside the moving
+   group, so the two never show at once. In a narrow stacked panel it sits under the price, and one
+   coin has it beside the price: moving it there would sweep it across the digits, so it gets a name
+   of its own there, and the old one fades out where it was while the new one fades in at its place. */
+@container (max-width: 760px) {
+  :root[data-vt='morph'] .wall:not([data-solo]) .row[data-vt-morph] .quote-side {
+    view-transition-name: vt-side-under;
+  }
+}
+
+::view-transition-old(vt-side),
+::view-transition-old(vt-side-under) {
+  animation: vt-out var(--vt-swap-out) var(--ease-exit) both;
+}
+
+/* Left in place, not moving with its row: it goes at once. */
+::view-transition-old(vt-side):only-child,
+::view-transition-old(vt-side-under):only-child {
+  animation: vt-out var(--vt-chart-out) var(--ease-enter) both;
+}
+
+::view-transition-new(vt-side),
+::view-transition-new(vt-side-under) {
+  animation: vt-in var(--vt-swap-in) var(--ease-enter-soft) var(--vt-swap-out) both;
+}
+
+/* Arriving in place, not moving: it waits until the price has nearly reached its own place. */
+::view-transition-new(vt-side):only-child,
+::view-transition-new(vt-side-under):only-child {
+  animation: vt-in var(--vt-root-in) var(--ease-enter-soft) var(--vt-root-in-delay) both;
+}
+
+/* The row's 24h line is only in the stacked row, the chart only in the solo one. On the way to one
+   coin the line leaves at once and the chart arrives over the last 60%; on the way back the chart
+   leaves at once and the line arrives with the rest of the wall. */
+::view-transition-old(vt-line):only-child,
+::view-transition-old(vt-chart):only-child {
+  animation: vt-out var(--vt-chart-out) var(--ease-enter) both;
+}
+
+::view-transition-new(vt-chart):only-child {
+  animation: vt-in calc(var(--vt-move) * 0.6) var(--ease-enter-soft) calc(var(--vt-move) * 0.4) both;
+}
+
+::view-transition-new(vt-line):only-child {
+  animation: vt-in var(--vt-root-in) var(--ease-enter-soft) var(--vt-root-in-delay) both;
+}
+
+/* The rest of the wall: on the way to one coin it leaves fast while the coin's own glow comes up
+   under the growing glass; on the way back the solo glow holds, then goes, while the wall comes
+   back once the glass is under way, so the screen never goes dark between them. */
+:root[data-vt='morph'][data-vt-to='solo']::view-transition-old(root) {
+  mix-blend-mode: normal;
+  animation: vt-out var(--vt-root-out) linear both;
+}
+
+:root[data-vt='morph'][data-vt-to='solo']::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation: vt-in var(--vt-move) var(--ease-enter-soft) both;
+}
+
+:root[data-vt='morph'][data-vt-to='wall']::view-transition-old(root) {
+  mix-blend-mode: normal;
+  animation: vt-out var(--vt-move) var(--ease-exit) both;
+}
+
+:root[data-vt='morph'][data-vt-to='wall']::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation: vt-in var(--vt-root-in) var(--ease-enter-soft) var(--vt-root-in-delay) both;
+}
+
+/* Both kinds: everything laid over the wall keeps a name, so it stays on top, sharp and still,
+   over the moving glass and the fading screen. Only what shows is named: a group carries its
+   element's backdrop-filter even where the element is see-through, which would leave a blurred
+   patch where an idle button or an empty status line is. Each group gets its element's corner
+   radius, or the carried blur would be a rectangle. */
+:root[data-vt] body:not(.is-idle) .compare-button,
+:root[data-vt] .compare-button:focus-visible {
+  view-transition-name: vt-compare;
+}
+
+:root[data-vt] body:not(.is-idle) .options-button,
+:root[data-vt] .options-button:focus-visible,
+:root[data-vt] .options-button[aria-expanded='true'] {
+  view-transition-name: vt-gear;
+}
+
+:root[data-vt] body:not(.is-idle) #fullscreen,
+:root[data-vt] #fullscreen:focus-visible {
+  view-transition-name: vt-fullscreen;
+}
+
+:root[data-vt] .holdings-total:not([hidden]) {
+  view-transition-name: vt-holdings;
+}
+
+:root[data-vt] .status:not(:empty) {
+  view-transition-name: vt-status;
+}
+
+:root[data-vt] .options.is-open {
+  view-transition-name: vt-options;
+}
+
+:root[data-vt] .alert-banner:nth-child(1) {
+  view-transition-name: vt-banner-1;
+}
+
+:root[data-vt] .alert-banner:nth-child(2) {
+  view-transition-name: vt-banner-2;
+}
+
+:root[data-vt] .alert-banner:nth-child(3) {
+  view-transition-name: vt-banner-3;
+}
+
+::view-transition-group(vt-compare),
+::view-transition-group(vt-gear),
+::view-transition-group(vt-fullscreen),
+::view-transition-group(vt-holdings),
+::view-transition-group(vt-status),
+::view-transition-group(vt-options),
+::view-transition-group(vt-banner-1),
+::view-transition-group(vt-banner-2),
+::view-transition-group(vt-banner-3) {
+  z-index: 1;
+  border-radius: 999px;
+}
+
+::view-transition-group(vt-compare),
+::view-transition-group(vt-gear),
+::view-transition-group(vt-fullscreen) {
+  border-radius: 50%;
+}
+
+::view-transition-group(vt-options) {
+  border-radius: 22px;
 }
 
 @keyframes vt-out {
@@ -491,6 +1047,13 @@ body {
 @keyframes vt-in {
   from {
     opacity: 0;
+  }
+}
+
+@keyframes vt-rise {
+  from {
+    opacity: 0;
+    scale: 0.985;
   }
 }
 
@@ -567,6 +1130,26 @@ body.is-idle .control:not(:focus-visible) {
   gap: 0.35em;
 }
 
+/* The stats stay under the change, right of the price, at any width. The side column stays shorter
+   than the price (about 0.8 of it with two lines), so the top band and the chart do not move. */
+.wall[data-solo] .stats {
+  --stats-room: calc(100cqw - 2 * var(--pad) - (var(--price-em) + 0.25) * var(--price-size));
+}
+
+/* Three lines (day range, pressure, holdings): a little tighter, so the side column stays within the
+   price's height even where the change's 14 px floor makes it taller. */
+.wall[data-solo] .stats:has(> :nth-child(3)) {
+  row-gap: 0.2em;
+  line-height: 1.05;
+}
+
+/* On a short screen the change's 14 px floor would make the side column taller than the price. */
+@container (max-height: 440px) {
+  .wall[data-solo] .stats {
+    display: none;
+  }
+}
+
 /* No press scale in solo mode: the chart laid over the panel would not scale with it. */
 .wall[data-solo] .panel:active {
   scale: none;
@@ -620,6 +1203,37 @@ body.is-idle .control:not(:focus-visible) {
 .chart-note::before {
   content: '·';
   margin: 0 0.5em;
+}
+
+/* The averages' legend (view.js renderAveragesLegend): each name in its line's color, after a short
+   stroke of it. */
+.chart-legend {
+  margin-left: 1.2em;
+}
+
+.chart-legend[hidden] {
+  display: none;
+}
+
+.chart-legend-fast {
+  color: var(--ema-fast);
+}
+
+.chart-legend-slow {
+  margin-left: 0.9em;
+  color: var(--ema-slow);
+}
+
+.chart-legend-fast::before,
+.chart-legend-slow::before {
+  content: '';
+  display: inline-block;
+  width: 0.9em;
+  height: 2px;
+  margin-right: 0.4em;
+  border-radius: 1px;
+  background: currentColor;
+  vertical-align: middle;
 }
 
 .chart-chips {
@@ -697,6 +1311,13 @@ body.is-idle .control:not(:focus-visible) {
   opacity: var(--stale-opacity);
 }
 
+/* Nothing drawn yet (chart-view.js, compare-view.js): hidden at once, so the drawing fades in over
+   the transition above when its bars arrive, instead of popping in. */
+.chart-canvas.is-blank {
+  opacity: 0;
+  transition: none;
+}
+
 /* ---- Chart hover (hover spec, 2026-10-17). chart-view.js sets the classes and --hover-*
    properties on its .chart-canvas div and writes the price as the tag's text; the dot, the glass
    price tag and the dim are drawn here. Sizes are in em of the chart bar's font size. ---- */
@@ -762,9 +1383,11 @@ body.is-idle .control:not(:focus-visible) {
     scale var(--dur-feedback) var(--ease-enter);
 }
 
-/* The tag glides to the next price. Only the shown state glides, and chart-view.js places the
-   readout before it adds is-hovering, so a readout it had hidden does not slide in. */
-.chart-canvas.is-hovering .chart-hover-tag {
+/* On the line nothing glides while the pointer moves: chart-view.js moves the dot and the tag with
+   the pointer every frame, and a transition chasing them would lag behind it. On candles the tag
+   glides from candle to candle. Only the shown state glides, and chart-view.js places the readout
+   before it adds is-hovering, so a readout it had hidden does not slide in. */
+.chart-canvas.is-hovering.is-candles .chart-hover-tag {
   transition:
     opacity var(--dur-feedback) var(--ease-enter-soft),
     scale var(--dur-feedback) var(--ease-enter),
@@ -826,46 +1449,1281 @@ body.is-idle .chart * {
   cursor: none !important;
 }
 
-/* ---- 24h row line (charts spec section 5, slice D). A faint line in the bottom quarter of each
-   stacked panel, behind the text: it may pass behind the 24H label, never through the digits. ---- */
-.row-line {
-  --pad: clamp(14px, min(3cqw, 10cqh), 64px); /* .panel-body's padding: the line spans the text column */
+/* ---- High/low marks (feature pack 10). chart-view.js places each tag's top left corner at
+   --mark-x, --mark-y (px in the plot; it keeps the tag inside the plot and off the price axis),
+   points the caret at --mark-caret, and sets is-below when the tag hangs under its point. Quiet:
+   dim text on a faint glass chip, after the library's element so the hover mask never dims it, and
+   before the hover readout, which paints over it. ---- */
+.chart-mark {
   position: absolute;
-  bottom: calc(var(--pad) * 0.4);
-  left: var(--pad);
-  width: calc(100% - 2 * var(--pad));
-  height: calc(25% - var(--pad) * 0.4);
-  overflow: visible;
-  color: var(--glow-flat);
+  top: 0;
+  left: 0;
+  padding: 0.2em 0.45em;
+  border: 1px solid var(--glass-border);
+  border-radius: 0.4em;
+  background: rgba(16, 18, 22, 0.55);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+  color: var(--text-dim);
+  font-size: clamp(11px, 1.2vmin, 13px);
+  font-weight: 500;
+  line-height: 1.1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   pointer-events: none;
-  transition: opacity var(--dur-small) var(--ease-enter-soft);
+  translate: var(--mark-x, 0) var(--mark-y, 0);
 }
 
-.row-line path {
+.chart-mark[hidden] {
+  display: none;
+}
+
+/* The caret: a small triangle in the gap between the tag and its point (chart-view.js leaves 6 px). */
+.chart-mark::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: var(--mark-caret, 50%);
+  border-width: 5px 4px 0;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.22) transparent transparent;
+  translate: -50% 0;
+}
+
+.chart-mark.is-below::after {
+  top: auto;
+  bottom: 100%;
+  border-width: 0 4px 5px;
+  border-color: transparent transparent rgba(255, 255, 255, 0.22);
+}
+
+/* ---- Whale pops on the chart (feature pack 6). chart-view.js keeps one .chart-pop per pop at
+   --pop-x, --pop-y (the circle's centre) with --pop-size its diameter and data-side buy or sell (the
+   taker's side). is-new pops it in once; is-settled (8 s after the pop's own time) shrinks it to an
+   8 px dot and fades the amount; is-off hides it, without ending it, while its bar or price is out
+   of view; is-label-left puts the amount on the circle's left near the price axis; is-label-hidden
+   hides the amount of a pop with a newer one in its bar. ---- */
+.chart-pop {
+  --pop-color: var(--up);
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  translate: var(--pop-x, 0) var(--pop-y, 0);
+}
+
+.chart-pop[data-side='sell'] {
+  --pop-color: var(--down);
+}
+
+.chart-pop.is-off {
+  visibility: hidden;
+}
+
+/* A translucent fill and a 1 px ring. The size eases when an order grows and when it settles. */
+.chart-pop-circle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--pop-size, 18px);
+  height: var(--pop-size, 18px);
+  border: 1px solid color-mix(in srgb, var(--pop-color) 85%, transparent);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--pop-color) 22%, transparent);
+  translate: -50% -50%;
+  transition:
+    width var(--dur-move) var(--ease-enter-soft),
+    height var(--dur-move) var(--ease-enter-soft),
+    background-color var(--dur-move) var(--ease-enter-soft);
+}
+
+/* The amount, 6 px from the circle's edge (whales.js POP_LABEL_GAP). */
+.chart-pop-label {
+  position: absolute;
+  top: 0;
+  left: calc(var(--pop-size, 18px) / 2 + 6px);
+  color: var(--pop-color);
+  font-size: clamp(11px, 1.2vmin, 13px);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+  translate: 0 -50%;
+  transition: opacity var(--dur-move) var(--ease-exit);
+}
+
+.chart-pop.is-label-left .chart-pop-label {
+  right: calc(var(--pop-size, 18px) / 2 + 6px);
+  left: auto;
+}
+
+/* Fill backwards only: once over, an animation must not hold its end value, or the settled
+   state (the label's fade) could never apply. */
+.chart-pop.is-new .chart-pop-circle {
+  animation: pop-in 520ms ease-out backwards;
+}
+
+.chart-pop.is-new .chart-pop-label {
+  animation: pop-label-in var(--dur-small) var(--ease-enter-soft) 160ms backwards;
+}
+
+.chart-pop.is-settled .chart-pop-circle {
+  width: 8px;
+  height: 8px;
+  background: color-mix(in srgb, var(--pop-color) 55%, transparent);
+}
+
+.chart-pop.is-settled .chart-pop-label {
+  opacity: 0;
+}
+
+/* Another pop in the same bar is newer: its amount is the one shown, this one is a circle alone
+   (whales.js hiddenPopLabels). No pop-in for an amount that is not shown. */
+.chart-pop.is-label-hidden .chart-pop-label {
+  opacity: 0;
+  animation: none;
+}
+
+/* From nothing, a little past full size, and back. */
+@keyframes pop-in {
+  0% {
+    scale: 0;
+  }
+
+  60% {
+    scale: 1.15;
+  }
+
+  100% {
+    scale: 1;
+  }
+}
+
+@keyframes pop-label-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+/* ---- Alerts on the chart (feature pack 16). chart-view.js keeps one .chart-alert per alert: its
+   dashed line at --alert-y across the plot's width --alert-w (px; never over the price axis), and
+   its tag's top left corner at --alert-x, --alert-top, at the line's right end. data-pin="top" or
+   "bottom" means the level is outside the view: no line, and the tag waits at that edge with a ▲ or
+   ▼. is-off hides it while the library cannot place it. Only the tag takes the pointer, so the plot
+   under the line still gets the double-click that sets an alert. ---- */
+
+/* A double-click on the chart sets an alert; it must not also select the text around it. */
+.chart-canvas {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.chart-alert {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  animation: first-in var(--dur-small) var(--ease-enter-soft) backwards; /* a new alert fades in */
+}
+
+.chart-alert.is-off {
+  visibility: hidden;
+}
+
+.chart-alert-line {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--alert-w, 0);
+  height: 0;
+  border-top: 1px dashed color-mix(in srgb, var(--warning) 55%, transparent);
+  translate: 0 var(--alert-y, 0);
+}
+
+.chart-alert[data-pin] .chart-alert-line {
+  display: none;
+}
+
+/* The tag: the marks' glass chip with an amber edge, amber bell and price, a dim ×. */
+.chart-alert-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.3em;
+  padding: 0.12em 0.15em 0.12em 0.45em;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 0.45em;
+  background: rgba(16, 18, 22, 0.78);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+  color: var(--warning);
+  font-size: clamp(11px, 1.2vmin, 13px);
+  font-weight: 600;
+  line-height: 1.1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  pointer-events: auto;
+  translate: var(--alert-x, 0) var(--alert-top, 0);
+}
+
+.chart-alert-bell {
+  display: inline-flex;
+}
+
+.chart-alert-bell svg {
+  width: 1em;
+  height: 1em;
+}
+
+.chart-alert-arrow:empty {
+  display: none;
+}
+
+/* The ×: small to look at, with a larger invisible hit area around it. */
+.chart-alert-remove {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 1.5em;
+  height: 1.5em;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0.35em;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 1.1em;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-feedback) var(--ease-enter-soft),
+    color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.chart-alert-remove::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+.chart-alert-remove:hover {
+  background: var(--glass-fill-hover);
+  color: var(--text);
+}
+
+.chart-alert-remove:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+/* ---- Trend line (charts spec section 5, slice D; slice 8b). The row's price action over the window
+   picked in the options (trendLine), in the room right of the side column: view.js puts it in the
+   price row after the price and the side column. It takes only the room left over (no size of its
+   own, and its negative margin hands back the flex gap before it), so the price, the change and the
+   stats lines lay out exactly as without it. Texture, not a chart: a thin line and a fill that fades
+   towards the bottom, both ends faded by a mask, no axis, no numbers. ---- */
+.row-line {
+  --line-gap: max(16px, calc(var(--price-size) * 0.25)); /* where the line and its label begin */
+  container: row-line / inline-size;
+  position: relative;
+  flex: 1 1 0;
+  align-self: stretch;
+  min-width: 0;
+  margin-left: calc(var(--price-size) * -0.25);
+  color: var(--glow-flat);
+  font-size: max(calc(var(--price-size) * 0.2), 14px);
+  line-height: 1;
+  pointer-events: none;
+}
+
+.row-line[hidden] {
+  display: none;
+}
+
+/* A little after the side column (the price-to-change gap), from under the name line to the bottom
+   padding. Fades in over its first 18 % and out over its last 10 %, before the padding. The first
+   path after a load or a window change fades in (data-drawn, view.js); later redraws do not. */
+.row-line-chart {
+  position: absolute;
+  top: 6%;
+  left: var(--line-gap);
+  /* An SVG is a replaced element: top and bottom alone would keep its 10:1 box. */
+  width: calc(100% - var(--line-gap));
+  height: 94%;
+  overflow: visible;
+  opacity: 0;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 18%, #000 90%, transparent);
+  mask-image: linear-gradient(to right, transparent, #000 18%, #000 90%, transparent);
+}
+
+.row-line[data-drawn] .row-line-chart {
+  opacity: 1;
+  transition: opacity var(--dur-move) var(--ease-enter-soft);
+}
+
+.row-line-path {
   fill: none;
   stroke: currentColor;
-  stroke-width: 2px;
+  stroke-width: 1.5px;
   stroke-opacity: 0.35;
   stroke-linecap: round;
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
 }
 
-/* The row's 24h direction colors it, like the glow; a stale price dims it; solo mode hides it. */
-.row[data-trend='up'] .row-line {
+.row-line-stop-top {
+  stop-color: currentColor;
+  stop-opacity: 0.08;
+}
+
+.row-line-stop-bottom {
+  stop-color: currentColor;
+  stop-opacity: 0;
+}
+
+/* Off the 24H window: the window's name, in the look of the 24H label under the change, at the
+   top left of the line, where it fades in (at the right it would read as the live dot's). */
+.row-line-label {
+  position: absolute;
+  top: 6%;
+  left: var(--line-gap);
+  color: var(--text-dim);
+  font-size: 0.6em;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  opacity: 0.7;
+}
+
+.row-line-label[hidden] {
+  display: none;
+}
+
+/* Less than about 140 px of room: no line at all. */
+@container row-line (max-width: 140px) {
+  .row-line-chart,
+  .row-line-label {
+    display: none;
+  }
+}
+
+/* The colour: at 24H the row's 24h direction, as the glow and the change text beside it; any other
+   window its own direction (data-direction, view.js). The row's stale dimming comes with the price
+   row's (.quote). */
+.row[data-trend='up'] .row-line[data-window='24h'],
+.row-line:not([data-window='24h'])[data-direction='up'] {
   color: var(--up);
 }
 
-.row[data-trend='down'] .row-line {
+.row[data-trend='down'] .row-line[data-window='24h'],
+.row-line:not([data-window='24h'])[data-direction='down'] {
   color: var(--down);
 }
 
-.row[data-stale] .row-line {
-  opacity: var(--stale-opacity);
-}
-
+/* Solo mode, a narrow panel (the change under the price) and a short narrow one: no line. */
 .wall[data-solo] .row-line {
   display: none;
+}
+
+@container (max-width: 760px) {
+  .row-line {
+    display: none;
+  }
+}
+
+/* ---- Options (feature pack, 2026-12-04). options-panel.js builds the gear and the panel and
+   sets .is-open; main.js keeps the page from going idle while it is open. ---- */
+
+/* The gear: the fullscreen button's look and idle behaviour (.control), one button and a gap to its
+   left. Above the panel's stacking, so it stays pressable while the panel is open. */
+.options-button {
+  --control-gap: 10px;
+  right: calc(var(--gap) * 2.5 + 44px + var(--control-gap));
+  z-index: 20;
+}
+
+.options-button[aria-expanded='true'] {
+  background-color: rgba(40, 43, 50, 0.8);
+}
+
+/* The compare button (feature pack 15): the same look and idle behaviour, left of the gear. Lit
+   while the compare view is on. */
+.compare-button {
+  right: calc(var(--gap) * 2.5 + (44px + 10px) * 2);
+}
+
+.compare-button[aria-pressed='true'] {
+  background-color: rgba(40, 43, 50, 0.8);
+}
+
+/* The panel, anchored above the two buttons at the bottom right. Hidden by visibility, so it
+   leaves the tab order and the accessibility tree, yet can fade: on close, visibility flips only
+   after the fade. */
+.options {
+  --options-pad: 16px;
+  position: fixed;
+  z-index: 20;
+  right: calc(var(--gap) * 2.5);
+  bottom: calc(var(--gap) * 2.5 + 44px + 12px);
+  width: min(340px, calc(100vw - var(--gap) * 5));
+  max-height: calc(100dvh - var(--gap) * 5 - 44px - 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px var(--options-pad) var(--options-pad);
+  border: 1px solid var(--glass-border);
+  border-radius: 22px;
+  background: rgba(16, 18, 22, 0.78);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    0 18px 48px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.3;
+  transform-origin: bottom right;
+  visibility: hidden;
+  pointer-events: none; /* also during the fade out */
+  opacity: 0;
+  translate: 0 8px;
+  scale: 0.98;
+  transition:
+    opacity var(--dur-exit) var(--ease-exit),
+    translate var(--dur-exit) var(--ease-exit),
+    scale var(--dur-exit) var(--ease-exit),
+    visibility 0s linear var(--dur-exit);
+}
+
+.options.is-open {
+  visibility: visible;
+  pointer-events: auto;
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+  transition:
+    opacity var(--dur-small) var(--ease-enter),
+    translate var(--dur-small) var(--ease-enter),
+    scale var(--dur-small) var(--ease-enter),
+    visibility 0s;
+}
+
+/* The panel itself takes focus when a mouse opens it; Tab then moves into its controls. */
+.options:focus {
+  outline: none;
+}
+
+.options-section + .options-section {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--glass-border);
+}
+
+.options-title {
+  margin: 4px 0 0;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* The title is a button across the row that folds or unfolds the section's items (options-panel.js;
+   aria-expanded, hidden on .options-items). It keeps the small-caps title look; the chevron points
+   down while the section is open and right while it is folded. No animation: a plain show and hide. */
+.options-fold {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: calc(100% + 16px);
+  min-height: 36px;
+  margin: 0 -8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  text-transform: inherit;
+  cursor: pointer;
+  transition: background-color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.options-fold:hover {
+  background-color: var(--glass-fill-hover);
+}
+
+.options-fold:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: -3px;
+}
+
+.options-chevron {
+  display: flex;
+  flex: none;
+}
+
+.options-fold[aria-expanded='false'] .options-chevron {
+  rotate: -90deg;
+}
+
+.options-items[hidden] {
+  display: none;
+}
+
+/* A switch is one button across the whole row: the label on the left, the track on the right. */
+.options-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: calc(100% + 16px);
+  min-height: 44px;
+  margin: 0 -8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.options-switch:hover {
+  background-color: var(--glass-fill-hover);
+}
+
+.options-switch:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: -3px;
+}
+
+.options-track {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 1px var(--glass-border);
+  transition: background-color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.options-knob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transition:
+    translate var(--dur-small) var(--ease-enter),
+    background-color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.options-switch[aria-checked='true'] .options-track {
+  background: var(--text);
+}
+
+.options-switch[aria-checked='true'] .options-knob {
+  translate: 14px 0;
+  background: var(--bg);
+}
+
+/* A choice: its label, then the chip group (the chart chips' look): at the right of the label, like
+   a switch, when they fit on one line (Size, Every), else on its own line under it (Trend line,
+   Smallest pop). The short rows pay for the Trend line's, so the Wall and Chart sections still fit
+   a 1080 px screen without scrolling. */
+.options-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  min-height: 44px;
+  padding: 5px 0;
+  transition: opacity var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.options-choice .chip-group {
+  min-width: 0;
+  flex-wrap: wrap;
+  border-radius: 18px;
+  font-size: 13px;
+}
+
+.options-choice.is-disabled {
+  opacity: 0.45;
+}
+
+/* The Alerts section (alerts-panel.js): the list of alerts across the coins, an empty line that
+   says how to add one, then the add row (coin chips, the price field, Add) and the reason a press
+   of Add was refused. */
+.alerts-list {
+  margin: 2px 0 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.alerts-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+}
+
+.alerts-symbol {
+  min-width: 3.2em;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.alerts-price {
+  flex: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.alerts-remove,
+.coins-move,
+.coins-remove {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-feedback) var(--ease-enter-soft),
+    color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.alerts-remove:hover,
+.coins-move:hover:not(:disabled),
+.coins-remove:hover:not(:disabled) {
+  background: var(--glass-fill-hover);
+  color: var(--text);
+}
+
+.alerts-remove:focus-visible,
+.coins-move:focus-visible,
+.coins-remove:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: -3px;
+}
+
+.alerts-empty {
+  margin: 6px 0 10px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.alerts-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.alerts-add .chip-group {
+  grid-column: 1 / -1;
+  justify-self: start;
+  flex-wrap: wrap;
+  border-radius: 18px;
+  font-size: 13px;
+}
+
+.alerts-field,
+.coins-field,
+.holdings-field {
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.alerts-field::placeholder,
+.coins-field::placeholder,
+.holdings-field::placeholder {
+  color: var(--text-dim);
+}
+
+.alerts-field:focus-visible,
+.coins-field:focus-visible,
+.holdings-field:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.alerts-add-button,
+.coins-apply,
+.coins-cancel,
+.coins-back,
+.coins-retry {
+  height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.alerts-add-button:hover,
+.coins-cancel:hover:not(:disabled),
+.coins-back:hover:not(:disabled),
+.coins-retry:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.alerts-add-button:focus-visible,
+.coins-apply:focus-visible,
+.coins-cancel:focus-visible,
+.coins-back:focus-visible,
+.coins-retry:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 2px;
+}
+
+.alerts-error {
+  margin: 2px 0 4px;
+  color: var(--warning);
+  font-size: 13px;
+}
+
+/* The Coins section (coins-panel.js): the draft list (a dot in each coin's accent, symbol, name,
+   move up, move down, remove), the search field with its note and matches, then Apply and reload,
+   Cancel and the reset, and a dim line about where the list is kept. */
+.coins-section [hidden],
+.holdings-section [hidden] {
+  display: none;
+}
+
+.coins-list {
+  margin: 2px 0 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.coins-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+}
+
+.coins-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin: 0 2px;
+  border-radius: 50%;
+  background: var(--coin-accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--coin-accent) 45%, transparent);
+}
+
+.coins-symbol,
+.coins-result-symbol {
+  flex: none;
+  min-width: 3.4em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.coins-name,
+.coins-result-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.coins-move {
+  font-size: 15px;
+}
+
+.coins-move:disabled,
+.coins-remove:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.coins-add {
+  display: grid;
+  gap: 6px;
+  padding: 8px 0 4px;
+}
+
+.coins-label {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.coins-field:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.coins-note,
+.coins-hint {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.coins-hint {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.coins-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  color: var(--warning);
+  font-size: 13px;
+}
+
+.coins-retry {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.coins-results {
+  display: grid;
+  gap: 2px;
+}
+
+.coins-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+.coins-result:hover,
+.coins-result:focus-visible {
+  background: var(--glass-fill-hover);
+}
+
+.coins-result:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: -3px;
+}
+
+.coins-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0 2px;
+}
+
+/* Apply is the one press that changes the wall, so it is the bright one. */
+.coins-apply {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--bg);
+}
+
+.coins-apply:hover:not(:disabled) {
+  background: #ffffff;
+}
+
+.coins-apply:disabled,
+.coins-cancel:disabled,
+.coins-back:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.coins-save-error {
+  margin: 4px 0 0;
+  color: var(--warning);
+  font-size: 13px;
+}
+
+/* The Holdings section (holdings-panel.js): per coin its symbol, the amount field and the amount's
+   value, a refused amount's reason under the field, and a dim line that nothing leaves the
+   browser. */
+.holdings-list {
+  margin: 2px 0 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.holdings-item {
+  display: grid;
+  grid-template-columns: 3.4em minmax(0, 1fr) minmax(6.5em, auto);
+  align-items: center;
+  gap: 4px 10px;
+  padding: 4px 0;
+}
+
+.holdings-symbol {
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.holdings-field[aria-invalid='true'] {
+  border-color: color-mix(in srgb, var(--warning) 60%, transparent);
+}
+
+.holdings-value {
+  color: var(--text-dim);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.holdings-error {
+  grid-column: 2 / -1;
+  margin: 0;
+  color: var(--warning);
+  font-size: 13px;
+}
+
+.holdings-note {
+  margin: 6px 0 0;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+/* ---- Alert banners (feature pack 16). banner.js keeps up to three .alert-banner buttons, oldest
+   first, in one .alert-banners live region at the top centre. Above everything, the options panel
+   included; each one slides down into place, and a click takes it away. ---- */
+.alert-banners {
+  position: fixed;
+  z-index: 40;
+  top: calc(var(--gap) * 1.5);
+  left: 50%;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100vw - var(--gap) * 4);
+  translate: -50% 0;
+  pointer-events: none;
+}
+
+.alert-banner {
+  max-width: 100%;
+  padding: 12px 22px;
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
+  border-radius: 999px;
+  background: rgba(16, 18, 22, 0.8);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    0 0 24px color-mix(in srgb, var(--warning) 14%, transparent),
+    0 14px 40px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+  font: inherit;
+  font-size: clamp(15px, 2vmin, 20px);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+  pointer-events: auto;
+  cursor: pointer;
+  animation: banner-in var(--dur-move) var(--ease-enter) backwards;
+}
+
+/* A notice (banner.js direction 'none', e.g. `Auto-rotate off`): plain glass, no amber, for 3 s. */
+.alert-banner[data-direction='none'] {
+  border-color: var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    0 14px 40px rgba(0, 0, 0, 0.45);
+  font-weight: 500;
+}
+
+.alert-banner:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 2px;
+}
+
+@keyframes banner-in {
+  from {
+    opacity: 0;
+    translate: 0 -14px;
+  }
+}
+
+/* ---- Holdings total (feature pack 17). view.js keeps one .holdings-total. With all coins shown
+   it sits at the bottom right of the screen, just left of the round buttons and as tall as they
+   are. Not the bottom left: every row's big price starts at the left, and with four coins (or a
+   short screen) the last row's price reaches down to where a pill there would sit. The right end of
+   a row holds only its faint 24h line. In solo mode it moves into the solo row, on the head line's
+   height just left of the live dot, since the chart owns the bottom there. Information, not a
+   control: it does not hide when the page goes idle and takes no pointer events. ---- */
+.holdings-total {
+  /* The round buttons right of it (fullscreen, options and compare), each 44px, and the space between. */
+  --controls: 3;
+  --controls-width: calc(var(--controls) * 44px + (var(--controls) - 1) * var(--control-gap, 10px));
+  position: fixed;
+  z-index: 5;
+  right: calc(var(--gap) * 2.5 + var(--controls-width) + 16px);
+  bottom: calc(var(--gap) * 2.5);
+  display: block;
+  height: 44px;
+  /* Never past the left edge's own margin. */
+  max-width: calc(100vw - var(--gap) * 5 - var(--controls-width) - 16px);
+  margin: 0;
+  padding: 0 1.1em;
+  overflow: hidden;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: rgba(16, 18, 22, 0.72);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+  color: var(--text);
+  font-size: clamp(13px, 1.5vmin, 17px);
+  font-weight: 500;
+  line-height: 42px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.holdings-total[hidden] {
+  display: none;
+}
+
+/* On a narrow screen the status line (bottom centre, only while the feed is not live) would run
+   into it, so it steps up above it meanwhile. */
+@media (max-width: 1100px) {
+  .status:not(:empty) ~ .holdings-total {
+    bottom: calc(var(--gap) * 2.5 + 44px + 10px);
+  }
+}
+
+/* On a phone-width screen a row's price and change fill the row's width, so nothing at the bottom
+   is free: the wall ends above the pill and the buttons instead, while the pill shows with all
+   coins (in solo mode the pill is inside the row and this does not apply). */
+@media (max-width: 700px) {
+  body:has(> .holdings-total:not([hidden])) .wall {
+    padding-bottom: calc(var(--gap) * 2.5 + 44px + var(--gap));
+  }
+}
+
+/* Solo: measured against the solo row (a size container, the panel's own box) like .chart: the
+   panel's --pad and the head line's font size. Right of it only the live dot (0.55 em) and the
+   head's 0.6 em gap; its width stops short of the coin's symbol and name, estimated from their
+   length in characters (--head-ch, set by view.js), and the text ends in an ellipsis past that. */
+.row > .holdings-total {
+  --pad: clamp(14px, min(3cqw, 10cqh), 64px);
+  --head: clamp(14px, 4.5cqh, 30px);
+  position: absolute;
+  z-index: 3;
+  top: calc(var(--pad) + var(--head) / 2);
+  right: calc(var(--pad) + var(--head) * 1.15);
+  bottom: auto;
+  height: auto;
+  max-width: max(0px, calc(100cqw - 2 * var(--pad) - var(--head) * (var(--head-ch, 12) * 0.62 + 3)));
+  padding: 0.5em 0.9em;
+  font-size: max(13px, calc(var(--head) * 0.62));
+  line-height: 1.1;
+  translate: 0 -50%;
+}
+
+/* ---- Compare view (feature pack 15). view.js sets data-view="compare" on the wall, which hides the
+   rows, and shows .compare, the wall's only item then: one glass panel holding the solo chart's
+   header line (.chart-bar: label and note, size chips and zoom group, hidden when idle like them),
+   the legend line and the box compare-view.js draws in. ---- */
+.wall[data-view='compare'] > .row {
+  display: none;
+}
+
+.compare {
+  --pad: clamp(14px, 2.4vmin, 40px);
+  position: relative;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  row-gap: 12px;
+  padding: var(--pad);
+  isolation: isolate;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+}
+
+.compare[hidden] {
+  display: none;
+}
+
+/* The flat rows' soft grey light, fainter, so the glass has something to work on. */
+.compare::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: radial-gradient(
+    ellipse 55% 70% at 35% 55%,
+    color-mix(in srgb, var(--glow-flat) 14%, transparent),
+    transparent 70%
+  );
+  pointer-events: none;
+}
+
+/* `BTC +1.24%  ·  SOL −0.38%`: each entry a button (click: that coin alone), the symbol in its
+   accent after a short stroke of it, like the averages' legend, the percent green, red or dim. */
+.compare-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 4px;
+  margin: 0;
+  font-size: clamp(13px, 1.5vmin, 16px);
+  font-weight: 500;
+  line-height: 1;
+}
+
+.compare-entry {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.45em;
+  padding: 0.4em 0.6em;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-feedback) var(--ease-enter-soft);
+}
+
+/* The first entry's text lines up with the label above it. */
+.compare-entry:first-child {
+  margin-left: -0.6em;
+}
+
+.compare-entry:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.compare-entry:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 2px;
+}
+
+.compare-symbol {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.compare-symbol::before {
+  content: '';
+  display: inline-block;
+  width: 0.9em;
+  height: 2px;
+  margin-right: 0.45em;
+  border-radius: 1px;
+  background: currentColor;
+  vertical-align: middle;
+}
+
+.compare-percent {
+  color: var(--text-dim);
+}
+
+.compare-percent[data-direction='up'] {
+  color: var(--up);
+}
+
+.compare-percent[data-direction='down'] {
+  color: var(--down);
+}
+
+.compare-sep {
+  color: var(--text-dim);
+  margin: 0 0.1em;
+}
+
+body.is-idle .compare,
+body.is-idle .compare * {
+  cursor: none !important;
+}
+
+/* The holdings total stays at the bottom right in compare. While it shows, the chart ends above it,
+   so the pill sits in the panel's bottom band (beside the round buttons) and never on the time
+   axis. */
+body:has(> .holdings-total:not([hidden])) .compare-box {
+  margin-bottom: max(0px, calc(var(--gap) * 1.5 + 44px + 8px - var(--pad)));
+}
+
+/* On a short screen the band would cost the chart too much: the pill hides while compare is on. */
+@media (max-height: 500px) {
+  .wall[data-view='compare'] ~ .holdings-total {
+    display: none;
+  }
+
+  body:has(> .holdings-total:not([hidden])) .compare-box {
+    margin-bottom: 0;
+  }
+}
+
+/* On a narrow screen with the status line showing, the pill would step up onto the chart: it hides
+   in compare until the feed is back. */
+@media (max-width: 1100px) {
+  .wall[data-view='compare'] ~ .status:not(:empty) ~ .holdings-total {
+    display: none;
+  }
 }
 
 /* ---- Reduce Motion: no drift, no dot breath, no morph, no digit fade, no press scale.
@@ -882,10 +2740,20 @@ body.is-idle .chart * {
     scale: none;
   }
 
+  /* transitions.js starts no transition here at all; this only keeps any that does start still. */
   ::view-transition-group(*),
   ::view-transition-old(*),
   ::view-transition-new(*) {
     animation: none !important;
+  }
+
+  /* Charts: the drawing shows as it is drawn, with no fade (the empty chart shows, as before). */
+  .chart-canvas.is-blank {
+    opacity: 1;
+  }
+
+  .chart-canvas.is-dim.is-blank {
+    opacity: var(--stale-opacity);
   }
 
   /* Chart hover: no scale and no glide; the fade stays. The shown-state selectors outrank
@@ -897,7 +2765,73 @@ body.is-idle .chart * {
     scale: none;
   }
 
-  .chart-canvas.is-hovering .chart-hover-tag {
+  .chart-canvas.is-hovering .chart-hover-tag,
+  .chart-canvas.is-hovering.is-candles .chart-hover-tag {
     transition: opacity var(--dur-feedback) var(--ease-enter-soft);
+  }
+
+  /* Options: no rise and no scale; a short fade, and the switch knob jumps. */
+  .options,
+  .options.is-open {
+    translate: none;
+    scale: none;
+  }
+
+  .options {
+    transition:
+      opacity var(--dur-feedback) linear,
+      visibility 0s linear var(--dur-feedback);
+  }
+
+  .options.is-open {
+    transition:
+      opacity var(--dur-feedback) linear,
+      visibility 0s;
+  }
+
+  .options-knob {
+    transition: background-color var(--dur-feedback) linear;
+  }
+
+  /* Big-move pulse: no swelling; one steady border highlight for the same 2.4 s, which still says
+     that this coin just moved, and which way. */
+  .row[data-pulse] .glow::after {
+    animation: none;
+  }
+
+  .row[data-pulse] .panel {
+    animation: none;
+    border-color: color-mix(in srgb, var(--pulse-color) 75%, transparent);
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      0 0 0 1px color-mix(in srgb, var(--pulse-color) 30%, transparent);
+  }
+
+  /* Trend line: it appears without the fade. */
+  .row-line[data-drawn] .row-line-chart {
+    transition: none;
+  }
+
+  /* Stats: the dot and the split jump to their new place. */
+  .stat-mark {
+    transition: none !important;
+  }
+
+  /* Whale pops: no pop-in scale, they just appear; the settle is the same without the shrinking
+     motion (the circle becomes the dot at once), and the amount still fades. */
+  .chart-pop.is-new .chart-pop-circle {
+    animation: none;
+  }
+
+  .chart-pop-circle {
+    transition: none;
+  }
+
+  /* Alert banners: no slide, they just appear. A new stats line and a new alert on the chart just
+     appear too. */
+  .alert-banner,
+  .stat > *,
+  .chart-alert {
+    animation: none;
   }
 }

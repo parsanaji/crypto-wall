@@ -71,6 +71,9 @@ test('emits ticks for subscribed coins and reports live once', () => {
     price: 83589.99,
     open24h: 83000,
     time: Date.UTC(2026, 9, 14, 3, 23, 27, 316),
+    low24h: null,
+    high24h: null,
+    volume24h: null,
   });
   assert.deepEqual(context.states, ['connecting', 'live']);
 });
@@ -159,6 +162,7 @@ test('a feed error is logged and treated as a failed connection that keeps backi
   for (const delay of [1000, 2000, 4000]) {
     const socket = context.sockets.at(-1);
     socket.open();
+    // GHOST-USD is not one of the feed's coins, so this is not about a coin it asked for.
     socket.message({ type: 'error', message: 'Failed to subscribe', reason: 'GHOST-USD is not a valid product' });
     assert.equal(socket.closed, true);
     const before = context.sockets.length;
@@ -170,6 +174,158 @@ test('a feed error is logged and treated as a failed connection that keeps backi
   assert.deepEqual(context.states, ['connecting', 'reconnecting']);
   assert.equal(context.errors.length, 3);
   assert.match(context.errors[0], /GHOST-USD is not a valid product/);
+});
+
+test('any other error still reconnects, with or without a reason', () => {
+  for (const error of [
+    { type: 'error', message: 'Failed to subscribe', reason: 'rate limited' },
+    { type: 'error', message: 'Internal error' },
+    { type: 'error', message: 'Something else', reason: 'SOL-USD is not a valid product' },
+  ]) {
+    const rejected = [];
+    const context = setup({ onRejected: (id) => rejected.push(id) });
+    startLive(context);
+    context.sockets[0].message(error);
+    assert.equal(context.sockets[0].closed, true, JSON.stringify(error));
+    assert.deepEqual(context.states, ['connecting', 'live', 'reconnecting']);
+    context.clock.advance(1000);
+    assert.equal(context.sockets.length, 2);
+    assert.deepEqual(rejected, []);
+  }
+});
+
+// ---- A coin Coinbase does not list (delisted since the list was saved, or a saved list edited by
+// hand). Measured on the live feed: the subscribe gets one error per channel naming it, then a
+// normal `subscriptions` message without it, and the other coins flow as usual.
+
+const NOT_LISTED = { type: 'error', message: 'Failed to subscribe', reason: 'FAKE-USD is not a valid product' };
+const SUBSCRIPTIONS = {
+  type: 'subscriptions',
+  channels: ['ticker', 'heartbeat', 'matches'].map((name) => ({ name, product_ids: ['BTC-USD'] })),
+};
+
+function unlistedSetup(ids = ['BTC-USD', 'FAKE-USD']) {
+  const rejected = [];
+  const trades = [];
+  const context = setup({ ids, onRejected: (id) => rejected.push(id), onTrade: (trade) => trades.push(trade) });
+  return { ...context, rejected, trades };
+}
+
+test('a coin Coinbase does not list is reported once, and the feed stays live for the others', () => {
+  const context = unlistedSetup();
+  context.feed.start();
+  const socket = context.sockets[0];
+  socket.open();
+  assert.deepEqual(socket.sent, [subscribeMessage(['BTC-USD', 'FAKE-USD'])]);
+  for (let channel = 0; channel < 3; channel += 1) socket.message(NOT_LISTED);
+  socket.message(SUBSCRIPTIONS);
+  socket.message(BTC_TICK);
+  socket.message({ type: 'match', product_id: 'BTC-USD', price: '83590.01', size: '0.1', side: 'buy', time: BTC_TICK.time });
+  assert.deepEqual(context.rejected, ['FAKE-USD']);
+  assert.deepEqual(context.states, ['connecting', 'live']);
+  assert.equal(context.ticks.length, 1);
+  assert.equal(context.trades.length, 1);
+  assert.equal(socket.closed, false);
+  assert.deepEqual(context.errors, []); // not a failure, so not logged as one
+  // The good coin's heartbeats keep the watchdog fed: no reconnect.
+  for (let second = 0; second < 30; second += 1) {
+    context.clock.advance(1000);
+    socket.message(HEARTBEAT);
+  }
+  assert.equal(context.sockets.length, 1);
+  assert.deepEqual(context.states, ['connecting', 'live']);
+});
+
+test('the watchdog is not fooled: a feed that goes quiet after a rejection still reconnects', () => {
+  const context = unlistedSetup();
+  context.feed.start();
+  context.sockets[0].open();
+  context.sockets[0].message(NOT_LISTED);
+  context.clock.advance(STALE_AFTER_MS);
+  assert.deepEqual(context.states, ['connecting', 'live', 'reconnecting']);
+  context.clock.advance(1000);
+  assert.equal(context.sockets.length, 2);
+});
+
+test('later reconnects of this page load leave the rejected coin out of the subscribe', () => {
+  const context = unlistedSetup();
+  context.feed.start();
+  context.sockets[0].open();
+  context.sockets[0].message(NOT_LISTED);
+  context.sockets[0].serverClose();
+  context.clock.advance(1000);
+  context.sockets[1].open();
+  assert.deepEqual(context.sockets[1].sent, [subscribeMessage(['BTC-USD'])]);
+  // Reported once, even if Coinbase named it again.
+  context.sockets[1].message(NOT_LISTED);
+  assert.deepEqual(context.rejected, ['FAKE-USD']);
+  assert.equal(context.sockets[1].closed, false);
+});
+
+test('a rejected coin is never passed on, even if Coinbase sends something for it', () => {
+  const context = unlistedSetup();
+  startLive(context);
+  context.sockets[0].message(NOT_LISTED);
+  context.sockets[0].message({ ...BTC_TICK, product_id: 'FAKE-USD' });
+  assert.deepEqual(context.ticks, []);
+});
+
+test('when Coinbase lists none of the coins the feed stops instead of looping', () => {
+  const context = unlistedSetup(['FAKE-USD', 'GHOST-USD']);
+  context.feed.start();
+  const socket = context.sockets[0];
+  socket.open();
+  socket.message(NOT_LISTED);
+  assert.equal(socket.closed, false); // GHOST-USD may still work
+  socket.message({ ...NOT_LISTED, reason: 'GHOST-USD is not a valid product' });
+  assert.deepEqual(context.rejected, ['FAKE-USD', 'GHOST-USD']);
+  assert.equal(socket.closed, true);
+  assert.deepEqual(context.states, ['connecting', 'live', 'stopped']);
+  assert.equal(context.clock.pending(), 0);
+  context.feed.retryNow();
+  context.feed.start();
+  context.clock.advance(60000);
+  assert.equal(context.sockets.length, 1);
+  assert.deepEqual(context.states, ['connecting', 'live', 'stopped']);
+});
+
+test('the last coin rejected on a later connection stops the feed too', () => {
+  const context = unlistedSetup(['FAKE-USD', 'GHOST-USD']);
+  context.feed.start();
+  context.sockets[0].open();
+  context.sockets[0].message(NOT_LISTED);
+  context.sockets[0].message({ type: 'subscriptions', channels: [] });
+  context.clock.advance(STALE_AFTER_MS); // nothing to send heartbeats for
+  context.clock.advance(1000);
+  const second = context.sockets[1];
+  second.open();
+  assert.deepEqual(second.sent, [subscribeMessage(['GHOST-USD'])]);
+  second.message({ ...NOT_LISTED, reason: 'GHOST-USD is not a valid product' });
+  assert.equal(second.closed, true);
+  assert.equal(context.states.at(-1), 'stopped');
+  assert.equal(context.clock.pending(), 0);
+});
+
+test('an onRejected that throws is logged and the feed carries on for the others', () => {
+  const context = setup({
+    ids: ['BTC-USD', 'FAKE-USD'],
+    onRejected: () => {
+      throw new Error('view bug');
+    },
+  });
+  startLive(context);
+  assert.doesNotThrow(() => context.sockets[0].message(NOT_LISTED));
+  assert.equal(context.errors.length, 1);
+  context.sockets[0].message(BTC_TICK);
+  assert.equal(context.ticks.length, 1);
+  assert.equal(context.sockets[0].closed, false);
+});
+
+test('onRejected is optional', () => {
+  const context = setup({ ids: ['BTC-USD', 'FAKE-USD'] });
+  startLive(context);
+  assert.doesNotThrow(() => context.sockets[0].message(NOT_LISTED));
+  assert.equal(context.sockets[0].closed, false);
 });
 
 test('retryNow skips the wait and does not leave a second retry behind', () => {
@@ -290,6 +446,49 @@ test('trades for subscribed coins go to onTrade, not onTick', () => {
   };
   context.sockets[0].message(match);
   context.sockets[0].message({ ...match, trade_id: 8, product_id: 'ETH-USD' });
-  assert.deepEqual(trades, [{ kind: 'trade', id: 'BTC-USD', price: 83590.01, time: Date.UTC(2026, 9, 14, 3, 23, 28) }]);
+  assert.deepEqual(trades, [
+    {
+      kind: 'trade',
+      id: 'BTC-USD',
+      price: 83590.01,
+      time: Date.UTC(2026, 9, 14, 3, 23, 28),
+      size: 0.1,
+      side: 'sell',
+      taker: null,
+      replay: false,
+    },
+  ]);
   assert.deepEqual(context.ticks, []);
+});
+
+test('ticks and trades reach the consumer with the 24h and trade fields untouched', () => {
+  const trades = [];
+  const context = setup({ onTrade: (trade) => trades.push(trade) });
+  startLive(context);
+  context.sockets[0].message({ ...BTC_TICK, low_24h: '82000.5', high_24h: '84000', volume_24h: '9100.25' });
+  assert.deepEqual(context.ticks, [
+    {
+      kind: 'tick',
+      id: 'BTC-USD',
+      price: 83589.99,
+      open24h: 83000,
+      time: Date.UTC(2026, 9, 14, 3, 23, 27, 316),
+      low24h: 82000.5,
+      high24h: 84000,
+      volume24h: 9100.25,
+    },
+  ]);
+  context.sockets[0].message({
+    type: 'match',
+    product_id: 'BTC-USD',
+    price: '83590.01',
+    size: '2.5',
+    side: 'sell',
+    taker_order_id: 'taker-1',
+    time: '2026-10-14T03:23:28.000000Z',
+  });
+  assert.deepEqual(
+    trades.map(({ size, side, taker }) => ({ size, side, taker })),
+    [{ size: 2.5, side: 'buy', taker: 'taker-1' }],
+  );
 });

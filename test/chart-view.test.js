@@ -1,15 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { ALERT_EDGE_PX, ALERT_TAG_GAP_PX } from '../src/alerts.js';
 import { TREND_COLORS, createChartView } from '../src/chart-view.js';
-import { formatClock, formatPrice } from '../src/format.js';
+import { formatClock, formatPrice, formatUsdShort } from '../src/format.js';
 import { hoverMask } from '../src/hover.js';
+import { CARET_INSET, MARK_GAP } from '../src/marks.js';
+import { POP_SETTLE_MS, popDiameter } from '../src/whales.js';
+import { createFakeClock } from './helpers/fakes.js';
 
 const bar = (time, open, high, low, close) => ({ time, open, high, low, close });
 const BARS = [bar(100, 10, 12, 9, 11), bar(101, 11, 13, 10, 12)];
 
 // Just enough of a DOM element: a class list, children, text, inline custom properties, and an
-// offsetWidth that counts the style flushes the renderer asks for.
-function fakeNode(tag) {
+// offsetWidth that counts the style flushes the renderer asks for. `box` is the laid-out size the
+// offset properties report, for the overlay tags the renderer measures.
+function fakeNode(tag, box = { width: 0, height: 0 }) {
   const classes = new Set();
   const properties = new Map();
   const node = {
@@ -40,16 +45,46 @@ function fakeNode(tag) {
         return on;
       },
     },
+    writes: [], // every custom property written, in order, by name
     style: {
-      setProperty: (name, value) => properties.set(name, String(value)),
+      setProperty: (name, value) => {
+        node.writes.push(name);
+        properties.set(name, String(value));
+      },
       getPropertyValue: (name) => properties.get(name) ?? '',
     },
+    hidden: false,
+    dataset: {},
+    box: { ...box },
     get offsetWidth() {
       node.flushes += 1;
-      return 0;
+      return node.box.width;
+    },
+    get offsetHeight() {
+      node.flushes += 1;
+      return node.box.height;
     },
     append(...nodes) {
       node.children.push(...nodes);
+    },
+    attributes: new Map(),
+    listeners: {},
+    setAttribute(name, value) {
+      node.attributes.set(name, String(value));
+    },
+    getAttribute: (name) => node.attributes.get(name) ?? null,
+    addEventListener(type, fn) {
+      (node.listeners[type] ??= []).push(fn);
+    },
+    // Plays an event the test makes up on this node's own listeners.
+    fire(type, event = {}) {
+      for (const fn of node.listeners[type] ?? []) fn({ preventDefault() {}, stopPropagation() {}, ...event });
+    },
+    insertBefore(child, ref) {
+      const at = node.children.indexOf(ref);
+      if (at === -1) node.children.push(child);
+      else node.children.splice(at, 0, child);
+      return child;
     },
     remove() {
       node.removed = true;
@@ -63,6 +98,7 @@ function fakeNode(tag) {
 // value one a test can change.
 function fakeLib() {
   const charts = [];
+  const events = []; // every setData, in order, across both charts
   const createChart = (element, options) => {
     const libraryElement = fakeNode('div');
     const chart = {
@@ -76,6 +112,9 @@ function fakeLib() {
       pane: { width: 1042, height: 592 },
       scale: 10,
       noCoordinates: false,
+      // The pane's paint order, bottom first: a new series goes on top, as in the library.
+      order: [],
+      orderCalls: [],
       addSeries(definition, seriesOptions) {
         const series = {
           type: definition.type,
@@ -84,6 +123,15 @@ function fakeLib() {
           updates: [],
           setData(data) {
             series.data = data;
+            events.push(['setData', series]);
+          },
+          // Lightweight Charts 5.2.1: moves the series to that place in the pane's order (clamped to
+          // the list), the rest keeping theirs; a higher place paints later, on top.
+          setSeriesOrder(place) {
+            chart.orderCalls.push([series, place]);
+            const at = Math.min(Math.max(place, 0), chart.order.length - 1);
+            chart.order = chart.order.filter((entry) => entry !== series);
+            chart.order.splice(at, 0, series);
           },
           update(point) {
             series.updates.push(point);
@@ -92,18 +140,28 @@ function fakeLib() {
             Object.assign(series.options, next);
           },
           priceToCoordinate: (price) => (chart.noCoordinates ? null : 1000 - price * 10),
+          coordinateToPrice: (y) => (chart.noCoordinates ? null : (1000 - y) / 10),
         };
         chart.series.push(series);
+        chart.order.push(series);
         return series;
       },
       removeSeries(series) {
         chart.removed.push(series);
+        chart.order = chart.order.filter((entry) => entry !== series);
       },
       subscribeCrosshairMove(handler) {
         chart.handlers.add(handler);
       },
       unsubscribeCrosshairMove(handler) {
         chart.handlers.delete(handler);
+      },
+      dblHandlers: new Set(),
+      subscribeDblClick(handler) {
+        chart.dblHandlers.add(handler);
+      },
+      unsubscribeDblClick(handler) {
+        chart.dblHandlers.delete(handler);
       },
       chartElement: () => libraryElement,
       paneSize: () => ({ ...chart.pane }),
@@ -135,6 +193,7 @@ function fakeLib() {
   };
   return {
     charts,
+    events,
     createChart,
     LineSeries: { type: 'Line' },
     CandlestickSeries: { type: 'Candlestick' },
@@ -143,18 +202,62 @@ function fakeLib() {
   };
 }
 
-// Just enough of document.createElement for the renderer's divs.
-function fakeDoc() {
-  return { createElement: (tag) => fakeNode(tag) };
+// Just enough of document.createElement for the renderer's divs, each laid out at `box`.
+function fakeDoc(box) {
+  return { createElement: (tag) => fakeNode(tag, box) };
 }
 
-function setup() {
+// Animation frames that run only when the test says so: frame() runs the ones asked for so far.
+function fakeFrames() {
+  const pending = new Map();
+  let nextId = 1;
+  return {
+    requestFrame(fn) {
+      const id = nextId;
+      nextId += 1;
+      pending.set(id, fn);
+      return id;
+    },
+    cancelFrame: (id) => pending.delete(id),
+    pending: () => pending.size,
+    run() {
+      const due = [...pending.values()];
+      pending.clear();
+      for (const fn of due) fn();
+    },
+  };
+}
+
+// `clock` runs the pops' timers; its time is the view's now().
+// `callbacks` are the alert callbacks (onAlertRequest, onAlertRemove), left out unless given.
+// `frame()` runs the animation frame the hover readout waits for.
+function setup({ box, clock = createFakeClock(), callbacks = {}, doc = fakeDoc(box) } = {}) {
   const lib = fakeLib();
+  const frames = fakeFrames();
   const children = [];
   const container = { children, append: (...nodes) => children.push(...nodes) };
-  const view = createChartView(container, { lib, doc: fakeDoc() });
+  const view = createChartView(container, {
+    lib,
+    doc,
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    requestFrame: frames.requestFrame,
+    cancelFrame: frames.cancelFrame,
+    ...callbacks,
+  });
   const chart = lib.charts[0];
-  return { lib, view, chart, children, canvas: children[0], shown: () => chart.series.at(-1) };
+  return {
+    lib,
+    view,
+    chart,
+    clock,
+    frames,
+    frame: frames.run,
+    children,
+    canvas: children[0],
+    shown: () => chart.series.at(-1),
+  };
 }
 
 test('the chart gets a div of its own and a transparent, fixed look', () => {
@@ -162,7 +265,7 @@ test('the chart gets a div of its own and a transparent, fixed look', () => {
   assert.equal(lib.charts.length, 2); // the shown chart and the grid chart under it
   assert.deepEqual(children, [canvas]);
   assert.equal(canvas.tag, 'div');
-  assert.equal(canvas.className, 'chart-canvas');
+  assert.equal(canvas.className, 'chart-canvas is-blank'); // nothing drawn yet: see the fade tests
   assert.equal(chart.element, canvas);
   const { options } = chart;
   assert.equal(options.autoSize, true);
@@ -268,6 +371,46 @@ test('destroy removes the grid chart and stops the width sync', () => {
   assert.equal(chart.sizeHandlers.size, 0);
 });
 
+// A window resize or a phone turned: the library keeps the bar spacing, so each chart fits its bars
+// to the new width again at once instead of waiting for the next bar.
+test('a new size fits each chart\'s bars again, the shown chart and the grid chart each on its own event', () => {
+  const { lib, view, chart } = setup();
+  const grid = gridOf(lib);
+  assert.equal(grid.sizeHandlers.size, 1);
+  view.setMode('line');
+  view.setBars(BARS);
+  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  for (const handler of chart.sizeHandlers) handler();
+  assert.equal(chart.fits, shownFits + 1);
+  assert.equal(grid.fits, gridFits);
+  for (const handler of grid.sizeHandlers) handler();
+  assert.equal(grid.fits, gridFits + 1);
+  assert.equal(chart.fits, shownFits + 1);
+});
+
+test('a new size refits nothing while the chart has no bars or no series', () => {
+  const { lib, view, chart } = setup();
+  const grid = gridOf(lib);
+  for (const handler of [...chart.sizeHandlers, ...grid.sizeHandlers]) handler();
+  view.setMode('line'); // a series, still no bars
+  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  for (const handler of [...chart.sizeHandlers, ...grid.sizeHandlers]) handler();
+  assert.deepEqual([chart.fits, grid.fits], [shownFits, gridFits]);
+});
+
+test('after destroy a size event refits nothing, and both charts are unsubscribed', () => {
+  const { lib, view, chart } = setup();
+  const grid = gridOf(lib);
+  view.setMode('line');
+  view.setBars(BARS);
+  const handlers = [...chart.sizeHandlers, ...grid.sizeHandlers];
+  view.destroy();
+  assert.equal(grid.sizeHandlers.size, 0);
+  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  for (const handler of handlers) handler(); // a late event already queued
+  assert.deepEqual([chart.fits, grid.fits], [shownFits, gridFits]);
+});
+
 test('line mode draws each close in the trend color and fits the bars to the width', () => {
   const { view, chart, shown } = setup();
   view.setMode('line');
@@ -351,6 +494,141 @@ test('the line takes the trend color and keeps it across a mode swap', () => {
   assert.equal(shown().options.color, '#8E949E');
 });
 
+// The drawing fades in (styles.css: .chart-canvas.is-blank is hidden, and showing it is an opacity
+// transition) when the chart goes from nothing drawn to drawn. Ordinary redraws never touch it.
+const blank = (canvas) => canvas.classList.contains('is-blank');
+
+// Records whether the div was hidden at each style flush the view asks for.
+function watchFlushes(canvas) {
+  const seen = [];
+  Object.defineProperty(canvas, 'offsetWidth', {
+    get() {
+      seen.push(blank(canvas));
+      return 0;
+    },
+  });
+  return seen;
+}
+
+test('the chart div stays hidden until it has bars to draw, then shows', () => {
+  const { view, canvas } = setup();
+  const flushes = watchFlushes(canvas);
+  view.setMode('line');
+  assert.equal(blank(canvas), true);
+  view.setBars([]);
+  assert.equal(blank(canvas), true);
+  // The one bar live trades make while the history loads is not a drawing yet.
+  view.setBars([BARS[0]]);
+  assert.equal(blank(canvas), true);
+  view.setBars(BARS);
+  assert.equal(blank(canvas), false);
+  assert.deepEqual(flushes, []); // the hidden state was on screen before, so the show is a fade
+});
+
+test('new bars, a refill and a zoom on a drawn chart do not fade it again', () => {
+  const { view, canvas } = setup();
+  view.setMode('line');
+  view.setBars(BARS);
+  const flushes = watchFlushes(canvas);
+  view.updateLast(bar(102, 12, 14, 11, 13));
+  view.updateLast(bar(102, 12, 15, 11, 14));
+  view.setBars([...BARS, bar(102, 12, 15, 11, 14)]);
+  view.setBars(BARS.slice(-2));
+  view.setTrend('down');
+  view.setDim(true);
+  view.setDim(false);
+  assert.equal(blank(canvas), false);
+  assert.deepEqual(flushes, []);
+});
+
+test('a new size or source starts from empty and fades in again', () => {
+  const { view, canvas } = setup();
+  view.setMode('candles');
+  view.setBars(BARS);
+  view.setBars([]);
+  assert.equal(blank(canvas), true);
+  view.updateLast(bar(200, 1, 2, 1, 2));
+  assert.equal(blank(canvas), true);
+  view.updateLast(bar(201, 2, 3, 2, 3));
+  assert.equal(blank(canvas), false);
+});
+
+test('a swap of line and candles on a drawn chart fades the new look in', () => {
+  const { view, canvas } = setup();
+  view.setMode('line');
+  view.setBars(BARS);
+  const flushes = watchFlushes(canvas);
+  view.setMode('candles');
+  // Hidden for one style pass, then shown: the opacity transition runs from 0.
+  assert.deepEqual(flushes, [true]);
+  assert.equal(blank(canvas), false);
+  view.setMode('candles'); // no change
+  assert.deepEqual(flushes, [true]);
+});
+
+test('a swap of line and candles with nothing drawn stays hidden, without a style pass', () => {
+  const { view, canvas } = setup();
+  const flushes = watchFlushes(canvas);
+  view.setMode('line');
+  view.setMode('candles');
+  assert.equal(blank(canvas), true);
+  assert.deepEqual(flushes, []);
+});
+
+test('bars that arrive before the first mode show once the mode draws them', () => {
+  const { view, canvas } = setup();
+  const flushes = watchFlushes(canvas);
+  view.setBars(BARS);
+  assert.equal(blank(canvas), true); // nothing can be drawn without a series
+  view.setMode('line');
+  assert.equal(blank(canvas), false);
+  assert.deepEqual(flushes, []);
+});
+
+// While the history loads, the few bars live trades make (several a second on the 1s size) are a
+// half-drawn chart: it stays hidden until the history is there, then fades in.
+test('while history loads the chart stays hidden, and shows when it is done', () => {
+  const { view, canvas } = setup();
+  view.setLoading(true);
+  view.setMode('line');
+  view.setBars(BARS);
+  view.updateLast(bar(102, 12, 13, 11, 12));
+  assert.equal(blank(canvas), true);
+  view.setLoading(false);
+  assert.equal(blank(canvas), false);
+});
+
+test('a history that fails shows what live trades drew', () => {
+  const { view, canvas } = setup();
+  view.setMode('line');
+  view.setLoading(true);
+  view.setBars(BARS);
+  view.setLoading(false); // History unavailable, retrying
+  assert.equal(blank(canvas), false);
+});
+
+test('a refill of a drawn chart (history loading again) keeps it shown', () => {
+  const { view, canvas } = setup();
+  view.setMode('line');
+  view.setBars(BARS);
+  const flushes = watchFlushes(canvas);
+  view.setLoading(true);
+  view.setBars(BARS);
+  view.setLoading(false);
+  view.setBars([...BARS, bar(102, 12, 15, 11, 14)]);
+  assert.equal(blank(canvas), false);
+  assert.deepEqual(flushes, []);
+});
+
+test('a swap of line and candles while history loads stays hidden', () => {
+  const { view, canvas } = setup();
+  view.setMode('line');
+  view.setLoading(true);
+  view.setBars(BARS);
+  view.setMode('candles');
+  assert.equal(blank(canvas), true);
+});
+
 test('setDim dims the chart div', () => {
   const { view, canvas } = setup();
   view.setDim(true);
@@ -379,12 +657,19 @@ test('destroy removes the chart and its div, and later calls do nothing', () => 
 });
 
 // Hover. `at` builds bars whose close is their time minus 89; `pointer` is a real move at a screen
-// spot, `reemit` the library re-sending the crosshair after a redraw, `LEAVE` the pointer leaving.
+// spot over the pane spot of that logical index (x = 10 * logical + 5, as the fake places bars),
+// `reemit` the library re-sending the crosshair after a redraw, `LEAVE` the pointer leaving. The
+// readout is written at the next animation frame: `frame()` runs it.
 const at = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => bar(from + i, 1, 1, 1, from + i - 89)); // close 11 at time 100
-const pointer = (logical, screenX = 10, screenY = 10) => ({ point: { x: 1, y: 1 }, logical, sourceEvent: { screenX, screenY } });
-const reemit = (logical) => ({ point: { x: 1, y: 1 }, logical, sourceEvent: undefined });
+const pointer = (logical, screenX = 10, screenY = 10) => ({
+  point: { x: 10 * logical + 5, y: 1 },
+  logical: Math.round(logical), // the library's own index is a whole bar
+  sourceEvent: { screenX, screenY },
+});
+const reemit = (logical) => ({ point: { x: 10 * logical + 5, y: 1 }, logical: Math.round(logical), sourceEvent: undefined });
 const LEAVE = { point: undefined, logical: undefined, sourceEvent: undefined };
 const send = (chart, param) => { for (const handler of chart.handlers) handler(param); };
+const pxOf = (value) => Number.parseFloat(value);
 
 // What styles.css gets to see: the canvas's two state classes, the tag's text and the --hover-* values.
 function readout(canvas) {
@@ -401,6 +686,7 @@ function readout(canvas) {
     color: property('color'),
   };
 }
+const positionWrites = (canvas) => canvas.writes.filter((name) => name === '--hover-x').length;
 
 test('hover pieces sit beside the library\'s element, hidden until a real move', () => {
   const { view, chart, canvas } = setup();
@@ -416,149 +702,194 @@ test('hover pieces sit beside the library\'s element, hidden until a real move',
   assert.equal(readout(canvas).shown, false);
 });
 
-test('a real move over the line shows the dot, the dim and the tag for the nearest bar', () => {
-  const { view, chart, canvas } = setup();
+test('a real move over the line puts the dot at the pointer, on the line between the two bars', () => {
+  const { view, chart, canvas, frame } = setup();
   view.setMode('line');
   view.setBars(at(100, 104));
-  send(chart, pointer(2.4));
+  send(chart, pointer(2.4)); // x 29: four tenths of the way from bar 2 (x 25, close 13) to bar 3 (x 35, close 14)
+  assert.equal(readout(canvas).shown, false); // nothing is written before the frame
+  frame();
   assert.deepEqual(readout(canvas), {
     shown: true,
     candles: false,
-    text: formatPrice(13),
-    x: '25px', // bar 2 at scale 10
-    y: '870px', // close 13
+    text: formatPrice(13.4),
+    x: '29px', // the pointer's own x
+    y: '866px', // between bar 2's y (870) and bar 3's (860)
     scaleW: '78px',
-    mask: hoverMask({ edgeX: 25, paneWidth: 1042, paneHeight: 592 }),
+    mask: hoverMask({ edgeX: 29, paneWidth: 1042, paneHeight: 592 }), // the dim starts at the dot
     color: '#8E949E',
   });
   assert.equal(canvas.flushes, 1); // one style flush before is-hovering, so the first placement does not glide
-  send(chart, pointer(3, 11));
-  assert.equal(readout(canvas).text, formatPrice(14));
+  send(chart, pointer(3.75, 11));
+  frame();
+  assert.equal(readout(canvas).x, '42.5px');
+  assert.equal(readout(canvas).y, '852.5px');
+  assert.equal(readout(canvas).text, formatPrice(14.75));
   assert.equal(canvas.flushes, 1); // no flush while shown
 });
 
-test('candles show no dot, dim after the hovered candle and read its close', () => {
-  const { view, chart, canvas } = setup();
-  view.setMode('candles');
-  view.setBars(at(100, 104));
-  send(chart, pointer(1));
-  const hover = readout(canvas);
-  assert.equal(hover.shown, true);
-  assert.equal(hover.candles, true); // styles.css draws no dot on is-candles
-  assert.equal(hover.text, formatPrice(12));
-  assert.equal(hover.mask, hoverMask({ edgeX: 20, paneWidth: 1042, paneHeight: 592 })); // halfway from 15 to 25
+test('every pixel of pointer travel moves the dot and the price along the segment', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('line');
+  view.setBars([bar(100, 1, 1, 1, 100), bar(101, 1, 1, 1, 90)]); // x 5 to 15, y 0 to 100
+  let last = null;
+  for (let x = 5; x <= 15; x += 1) {
+    send(chart, { point: { x, y: 1 }, logical: 0, sourceEvent: { screenX: x, screenY: 1 } });
+    frame();
+    const hover = readout(canvas);
+    assert.equal(pxOf(hover.x), x);
+    assert.equal(pxOf(hover.y), (x - 5) * 10);
+    assert.equal(hover.text, formatPrice(100 - (x - 5)));
+    if (last !== null) assert.notEqual(hover.text, last);
+    last = hover.text;
+  }
 });
 
-test('leaving the pane hides the readout', () => {
-  const { view, chart, canvas } = setup();
+test('left of the first bar and right of the last, the dot stays on that bar', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('line');
+  view.setBars(at(100, 104)); // bars at x 5 to 45
+  send(chart, { point: { x: 2, y: 1 }, logical: 0, sourceEvent: { screenX: 2, screenY: 1 } });
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).y, readout(canvas).text], ['5px', '890px', formatPrice(11)]);
+  send(chart, { point: { x: 300, y: 1 }, logical: 4, sourceEvent: { screenX: 300, screenY: 1 } });
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).y, readout(canvas).text], ['45px', '850px', formatPrice(15)]);
+  assert.equal(readout(canvas).mask, hoverMask({ edgeX: 45, paneWidth: 1042, paneHeight: 592 }));
+});
+
+test('one bar: the dot sits on it wherever the pointer is', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('line');
+  view.setBars(at(100, 100));
+  send(chart, pointer(3.3));
+  frame();
+  assert.deepEqual([readout(canvas).shown, readout(canvas).x, readout(canvas).text], [true, '5px', formatPrice(11)]);
+});
+
+test('two moves before a frame cost one write, from the newest pointer position', () => {
+  const { view, chart, canvas, frame, frames } = setup();
+  view.setMode('line');
+  view.setBars(at(100, 104));
+  send(chart, pointer(1.2, 11));
+  send(chart, pointer(2.4, 12));
+  assert.equal(frames.pending(), 1);
+  assert.equal(positionWrites(canvas), 0);
+  frame();
+  assert.equal(positionWrites(canvas), 1);
+  assert.equal(readout(canvas).x, '29px');
+  // New trades in the same frame wait for it too.
+  view.updateLast(bar(104, 1, 1, 1, 16));
+  view.updateLast(bar(104, 1, 1, 1, 17));
+  send(chart, pointer(2.5, 13));
+  assert.equal(frames.pending(), 1);
+  frame();
+  assert.equal(positionWrites(canvas), 2);
+  frame(); // nothing more was asked for
+  assert.equal(positionWrites(canvas), 2);
+});
+
+test('a still pointer keeps its x; bars moving under it carry the dot\'s y and the tag along the line', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('line');
+  view.setBars(at(100, 104));
+  send(chart, pointer(2)); // x 25, on bar 2 (close 13)
+  frame();
+  send(chart, pointer(3)); // the same screen spot (10, 10): a re-sent move, the pointer has not moved
+  send(chart, reemit(4)); // the library re-sending after a redraw
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).text], ['25px', formatPrice(13)]);
+  view.setBars(at(101, 105)); // a new bar shifted the series: bar 2 is time 103 now
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).y, readout(canvas).text], ['25px', '860px', formatPrice(14)]);
+  send(chart, pointer(3, 11));
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(15));
+});
+
+test('a new trade under a still pointer moves the dot\'s y and the tag with the newest segment', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('line');
+  view.setBars(at(100, 104));
+  send(chart, pointer(3.5)); // x 40: halfway from bar 3 (close 14) to bar 4 (close 15)
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(14.5));
+  view.updateLast(bar(104, 1, 1, 1, 20));
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).y, readout(canvas).text], ['40px', '830px', formatPrice(17)]);
+  view.updateLast(bar(105, 1, 1, 1, 21)); // a new bar further right: x 40 is still between bars 3 and 4
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(17));
+});
+
+test('a resize under a still pointer keeps the dot at the pointer and puts it on the moved line', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('line');
+  view.setBars(at(100, 104));
+  send(chart, pointer(2)); // x 25
+  frame();
+  chart.scale = 8; // bars at x 8 * index + 5: x 25 is halfway from bar 2 (21) to bar 3 (29)
+  chart.pane = { width: 900, height: 500 };
+  for (const handler of chart.sizeHandlers) handler();
+  frame();
+  assert.deepEqual([readout(canvas).x, readout(canvas).y, readout(canvas).text], ['25px', '865px', formatPrice(13.5)]);
+  assert.equal(readout(canvas).mask, hoverMask({ edgeX: 25, paneWidth: 900, paneHeight: 500 }));
+});
+
+test('leaving the pane hides the readout at once, and a frame already asked for shows nothing', () => {
+  const { view, chart, canvas, frame } = setup();
   view.setMode('line');
   view.setBars(at(100, 104));
   send(chart, pointer(2));
+  frame();
   assert.equal(readout(canvas).shown, true);
+  send(chart, pointer(2.5, 11));
   send(chart, LEAVE);
+  assert.equal(readout(canvas).shown, false);
+  frame();
+  assert.equal(readout(canvas).shown, false);
+  view.updateLast(bar(104, 1, 1, 1, 30)); // a trade after leaving brings nothing back
+  frame();
   assert.equal(readout(canvas).shown, false);
 });
 
 test('hovering an empty chart shows nothing', () => {
-  const { view, chart, canvas } = setup();
+  const { view, chart, canvas, frame } = setup();
   view.setMode('line');
   view.setBars([]); // history is still loading
-  assert.doesNotThrow(() => send(chart, pointer(0)));
+  assert.doesNotThrow(() => {
+    send(chart, pointer(0));
+    frame();
+  });
   assert.equal(readout(canvas).shown, false);
-});
-
-test('a still pointer never re-picks the bar', () => {
-  const { view, chart, canvas } = setup();
-  view.setMode('line');
-  view.setBars(at(100, 104));
-  send(chart, pointer(2));
-  send(chart, pointer(3)); // the same screen spot (10, 10): a re-sent move
-  assert.equal(readout(canvas).text, formatPrice(13));
-  send(chart, reemit(4)); // the bars moved under the still pointer
-  assert.equal(readout(canvas).text, formatPrice(13));
-  send(chart, pointer(3, 11));
-  assert.equal(readout(canvas).text, formatPrice(14));
-});
-
-test('setBars that appends or trims keeps the pinned time and places it again', () => {
-  const { view, chart, canvas } = setup();
-  view.setMode('line');
-  view.setBars(at(100, 104));
-  send(chart, pointer(2)); // time 102
-  view.setBars(at(101, 105)); // one appended, one trimmed: time 102 is bar 1 now
-  const hover = readout(canvas);
-  assert.equal(hover.shown, true);
-  assert.equal(hover.text, formatPrice(13));
-  assert.equal(hover.x, '15px');
-  view.setBars(at(102, 106));
-  assert.equal(readout(canvas).x, '5px');
-});
-
-test('setBars without the pinned time hides the readout until the next real move', () => {
-  const { view, chart, canvas } = setup();
-  view.setMode('line');
-  view.setBars(at(100, 104));
-  send(chart, pointer(0)); // time 100
-  assert.equal(readout(canvas).shown, true);
-  view.setBars(at(101, 105)); // time 100 trimmed away
-  assert.equal(readout(canvas).shown, false);
-  send(chart, reemit(0));
-  assert.equal(readout(canvas).shown, false);
-  send(chart, pointer(0)); // the same spot again
-  assert.equal(readout(canvas).shown, false);
-  send(chart, pointer(0, 12));
-  assert.equal(readout(canvas).shown, true);
-  assert.equal(readout(canvas).text, formatPrice(12));
-});
-
-test('updateLast keeps the pin and updates the tag only for the pinned bar', () => {
-  const { view, chart, canvas } = setup();
-  view.setMode('line');
-  view.setBars(at(100, 104));
-  send(chart, pointer(9)); // clamped to the newest bar, time 104
-  view.updateLast(bar(104, 1, 1, 1, 20));
-  assert.equal(readout(canvas).text, formatPrice(20));
-  view.updateLast(bar(105, 1, 1, 1, 21)); // a new bar: the pin stays on time 104
-  assert.equal(readout(canvas).text, formatPrice(20));
-  assert.equal(readout(canvas).x, '45px');
-  send(chart, pointer(1, 13));
-  view.updateLast(bar(105, 1, 1, 1, 22));
-  assert.equal(readout(canvas).text, formatPrice(12));
 });
 
 test('setMode hides the readout, and a re-sent move at the same spot keeps it hidden', () => {
-  const { view, chart, canvas } = setup();
+  const { view, chart, canvas, frame } = setup();
   view.setMode('line');
   view.setBars(at(100, 104));
   send(chart, pointer(2));
+  frame();
   assert.equal(readout(canvas).shown, true);
   view.setMode('candles');
+  frame();
   assert.equal(readout(canvas).shown, false);
   send(chart, pointer(2)); // Chrome re-sends the last move at the same spot
+  frame();
   assert.equal(readout(canvas).shown, false);
   send(chart, pointer(2, 14));
+  frame();
   assert.equal(readout(canvas).shown, true);
   assert.equal(readout(canvas).candles, true);
 });
 
-test('a library re-emit places the pinned readout again', () => {
-  const { view, chart, canvas } = setup();
-  view.setMode('line');
-  view.setBars(at(100, 104));
-  send(chart, pointer(2));
-  chart.scale = 8; // the chart was resized under the still pointer
-  chart.pane = { width: 900, height: 500 };
-  send(chart, reemit(2));
-  assert.equal(readout(canvas).x, '21px');
-  assert.equal(readout(canvas).mask, hoverMask({ edgeX: 21, paneWidth: 900, paneHeight: 500 }));
-});
-
 test('a missing coordinate hides the readout instead of writing NaN', () => {
-  const { view, chart, canvas } = setup();
+  const { view, chart, canvas, frame } = setup();
   view.setMode('line');
   view.setBars(at(100, 104));
   chart.noCoordinates = true;
-  send(chart, pointer(2));
+  send(chart, pointer(2.5));
+  frame();
   const hover = readout(canvas);
   assert.equal(hover.shown, false);
   for (const value of [hover.x, hover.y, hover.scaleW, hover.mask, hover.color]) {
@@ -567,12 +898,13 @@ test('a missing coordinate hides the readout instead of writing NaN', () => {
 });
 
 test('setTrend recolors the dot and the tag, even while hidden', () => {
-  const { view, chart, canvas } = setup();
+  const { view, chart, canvas, frame } = setup();
   view.setMode('line');
   view.setBars(at(100, 104));
   view.setTrend('up'); // before any move
   assert.equal(readout(canvas).color, '#34D399');
   send(chart, pointer(2));
+  frame();
   view.setTrend('down');
   assert.equal(readout(canvas).color, '#F87171');
   view.setMode('candles');
@@ -581,22 +913,930 @@ test('setTrend recolors the dot and the tag, even while hidden', () => {
 });
 
 test('the readout keeps working on a dimmed chart', () => {
-  const { view, chart, canvas } = setup();
+  const { view, chart, canvas, frame } = setup();
   view.setMode('line');
   view.setBars(at(100, 104));
   view.setDim(true); // the source is down; the history it shows stays true
   send(chart, pointer(2));
+  frame();
   assert.equal(readout(canvas).shown, true);
   assert.equal(readout(canvas).text, formatPrice(13));
 });
 
-test('destroy unsubscribes, and a late event does nothing', () => {
-  const { view, chart, canvas } = setup();
+test('destroy unsubscribes, drops a frame already asked for, and a late event does nothing', () => {
+  const { view, chart, canvas, frames, frame } = setup();
   view.setMode('line');
   view.setBars(at(100, 104));
   const [handler] = chart.handlers;
+  send(chart, pointer(2));
   view.destroy();
   assert.equal(chart.handlers.size, 0);
+  assert.equal(frames.pending(), 0);
   assert.doesNotThrow(() => handler(pointer(2, 15))); // a move already on its way when solo closed
+  frame();
   assert.equal(readout(canvas).shown, false);
+  assert.equal(positionWrites(canvas), 0);
+});
+
+// Candles keep the readout on the hovered candle, as before: no dot, the tag on its close and the
+// dim from halfway to the next candle, pinned to the candle's time while the pointer is still.
+test('candles show no dot, dim after the hovered candle and read its close', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('candles');
+  view.setBars(at(100, 104));
+  send(chart, pointer(1.3)); // the library rounds to candle 1
+  frame();
+  const hover = readout(canvas);
+  assert.equal(hover.shown, true);
+  assert.equal(hover.candles, true); // styles.css draws no dot on is-candles
+  assert.equal(hover.text, formatPrice(12));
+  assert.equal(hover.x, '15px'); // the candle's own x, not the pointer's
+  assert.equal(hover.y, '880px');
+  assert.equal(hover.mask, hoverMask({ edgeX: 20, paneWidth: 1042, paneHeight: 592 })); // halfway from 15 to 25
+});
+
+test('on candles a still pointer never re-picks the candle', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('candles');
+  view.setBars(at(100, 104));
+  send(chart, pointer(2));
+  send(chart, pointer(3)); // the same screen spot (10, 10): a re-sent move
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(13));
+  send(chart, reemit(4)); // the bars moved under the still pointer
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(13));
+  send(chart, pointer(3, 11));
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(14));
+});
+
+test('on candles setBars that appends or trims keeps the pinned time and places it again', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('candles');
+  view.setBars(at(100, 104));
+  send(chart, pointer(2)); // time 102
+  frame();
+  view.setBars(at(101, 105)); // one appended, one trimmed: time 102 is bar 1 now
+  frame();
+  const hover = readout(canvas);
+  assert.equal(hover.shown, true);
+  assert.equal(hover.text, formatPrice(13));
+  assert.equal(hover.x, '15px');
+  view.setBars(at(102, 106));
+  frame();
+  assert.equal(readout(canvas).x, '5px');
+});
+
+test('on candles setBars without the pinned time hides the readout until the next real move', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('candles');
+  view.setBars(at(100, 104));
+  send(chart, pointer(0)); // time 100
+  frame();
+  assert.equal(readout(canvas).shown, true);
+  view.setBars(at(101, 105)); // time 100 trimmed away
+  frame();
+  assert.equal(readout(canvas).shown, false);
+  send(chart, reemit(0));
+  frame();
+  assert.equal(readout(canvas).shown, false);
+  send(chart, pointer(0)); // the same spot again
+  frame();
+  assert.equal(readout(canvas).shown, false);
+  send(chart, pointer(0, 12));
+  frame();
+  assert.equal(readout(canvas).shown, true);
+  assert.equal(readout(canvas).text, formatPrice(12));
+});
+
+test('on candles updateLast keeps the pin and updates the tag only for the pinned candle', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('candles');
+  view.setBars(at(100, 104));
+  send(chart, pointer(9)); // clamped to the newest candle, time 104
+  frame();
+  view.updateLast(bar(104, 1, 1, 1, 20));
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(20));
+  view.updateLast(bar(105, 1, 1, 1, 21)); // a new candle: the pin stays on time 104
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(20));
+  assert.equal(readout(canvas).x, '45px');
+  send(chart, pointer(1, 13));
+  view.updateLast(bar(105, 1, 1, 1, 22));
+  frame();
+  assert.equal(readout(canvas).text, formatPrice(12));
+});
+
+test('on candles a library re-emit places the pinned readout again', () => {
+  const { view, chart, canvas, frame } = setup();
+  view.setMode('candles');
+  view.setBars(at(100, 104));
+  send(chart, pointer(2));
+  frame();
+  chart.scale = 8; // the chart was resized under the still pointer
+  chart.pane = { width: 900, height: 500 };
+  send(chart, reemit(2));
+  frame();
+  assert.equal(readout(canvas).x, '21px');
+  assert.equal(readout(canvas).mask, hoverMask({ edgeX: 25, paneWidth: 900, paneHeight: 500 })); // halfway from 21 to 29
+});
+
+// ---- High/low marks. WALK: line closes 51, 57, 46, 49 (high bar 1, low bar 2); candle highs
+// peak at 58 (bar 1) and lows bottom at 45 (bar 2). In the fake, x = 10 * index + 5 and
+// y = 1000 - 10 * price, inside the 1042 × 592 pane.
+const WALK = [bar(100, 50, 52, 48, 51), bar(101, 51, 58, 50, 57), bar(102, 57, 57, 45, 46), bar(103, 46, 50, 46, 49)];
+const TAG = { width: 60, height: 20 };
+
+function markOf(canvas, kind) {
+  const node = canvas.children.find((child) => child.classList.contains(`chart-mark-${kind}`));
+  if (node === undefined) return undefined;
+  const property = (name) => node.style.getPropertyValue(`--mark-${name}`);
+  return {
+    node,
+    shown: !node.hidden,
+    text: node.textContent,
+    x: property('x'),
+    y: property('y'),
+    caret: property('caret'),
+    below: node.classList.contains('is-below'),
+  };
+}
+
+test('high/low marks are off until asked for, and the chart draws as before', () => {
+  const { view, canvas } = setup({ box: TAG });
+  view.setMode('line');
+  view.setBars(WALK);
+  assert.equal(markOf(canvas, 'high'), undefined);
+  assert.deepEqual(
+    canvas.children.map((child) => child.className),
+    ['chart-grid', 'chart-hover-dot', 'chart-hover-tag'],
+  );
+});
+
+test('on, two tags sit after the library\'s element and under the hover readout, at the line\'s high and low', () => {
+  const { view, canvas } = setup({ box: TAG });
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setHighLow(true);
+  assert.deepEqual(
+    canvas.children.map((child) => child.className.replace(' is-below', '')),
+    ['chart-grid', 'chart-mark chart-mark-high', 'chart-mark chart-mark-low', 'chart-hover-dot', 'chart-hover-tag'],
+  );
+  const high = markOf(canvas, 'high');
+  assert.deepEqual({ ...high, node: null }, {
+    node: null,
+    shown: true,
+    text: formatPrice(57),
+    x: '0px', // centred on x 15, shifted in to the pane's left edge
+    y: `${430 - MARK_GAP - 20}px`, // above the point
+    caret: '15px', // still pointing at x 15
+    below: false,
+  });
+  const low = markOf(canvas, 'low');
+  assert.equal(low.text, formatPrice(46));
+  assert.equal(low.y, `${540 + MARK_GAP}px`); // below the point
+  assert.equal(low.caret, '25px');
+  assert.equal(low.below, true);
+});
+
+test('candles mark the highest high and the lowest low', () => {
+  const { view, canvas } = setup({ box: TAG });
+  view.setHighLow(true);
+  view.setMode('candles');
+  view.setBars(WALK);
+  assert.equal(markOf(canvas, 'high').text, formatPrice(58));
+  assert.equal(markOf(canvas, 'high').y, `${420 - MARK_GAP - 20}px`);
+  assert.equal(markOf(canvas, 'low').text, formatPrice(45));
+  view.setMode('line'); // a mode swap places them again, from the closes
+  assert.equal(markOf(canvas, 'high').text, formatPrice(57));
+});
+
+test('a tag near the right edge shifts left of the price axis; one with no room above goes below', () => {
+  const { view, chart, canvas } = setup({ box: TAG });
+  chart.scale = 300; // the low (bar 2) is at x 605
+  chart.pane = { width: 620, height: 592 };
+  view.setHighLow(true);
+  view.setMode('candles');
+  view.setBars([bar(100, 50, 99.5, 48, 51), ...WALK.slice(1)]); // a high at y 5
+  const low = markOf(canvas, 'low');
+  assert.equal(low.x, '560px');
+  assert.equal(low.caret, '45px');
+  const high = markOf(canvas, 'high');
+  assert.equal(high.below, true);
+  assert.equal(high.y, `${5 + MARK_GAP}px`);
+  assert.ok(Number.parseFloat(high.caret) <= 60 - CARET_INSET);
+});
+
+test('a newest bar that makes a new high moves the mark there', () => {
+  const { view, canvas } = setup({ box: TAG });
+  view.setHighLow(true);
+  view.setMode('line');
+  view.setBars(WALK);
+  view.updateLast(bar(103, 46, 59, 46, 59));
+  assert.equal(markOf(canvas, 'high').text, formatPrice(59));
+  assert.equal(markOf(canvas, 'high').x, '5px'); // centred on bar 3 at x 35
+  view.updateLast(bar(104, 59, 59, 45.5, 45.5)); // a new bar, the new low
+  assert.equal(markOf(canvas, 'low').text, formatPrice(45.5));
+  assert.equal(markOf(canvas, 'low').x, '15px'); // centred on bar 4 at x 45
+});
+
+test('the marks follow a change of the chart\'s size', () => {
+  const { view, chart, canvas } = setup({ box: TAG });
+  view.setHighLow(true);
+  view.setMode('line');
+  view.setBars(WALK);
+  chart.scale = 100; // the high, bar 1, is at x 105 now
+  for (const handler of chart.sizeHandlers) handler();
+  assert.equal(markOf(canvas, 'high').x, '75px');
+});
+
+test('no marks for under 2 bars, a flat line, or coordinates the library cannot give', () => {
+  const { view, chart, canvas } = setup({ box: TAG });
+  view.setHighLow(true);
+  view.setMode('line');
+  view.setBars(WALK.slice(0, 1));
+  assert.equal(markOf(canvas, 'high').shown, false);
+  assert.equal(markOf(canvas, 'low').shown, false);
+  view.setBars([bar(100, 1, 9, 1, 50), bar(101, 1, 9, 1, 50)]);
+  assert.equal(markOf(canvas, 'high').shown, false);
+  view.setBars(WALK);
+  assert.equal(markOf(canvas, 'high').shown, true);
+  chart.noCoordinates = true;
+  view.setBars(WALK);
+  assert.equal(markOf(canvas, 'high').shown, false);
+  assert.doesNotMatch(markOf(canvas, 'high').y, /NaN|null|undefined/);
+});
+
+test('turned off the marks hide and stay put; turned on again they are placed at once', () => {
+  const { view, canvas } = setup({ box: TAG });
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setHighLow(true);
+  view.setHighLow(false);
+  assert.equal(markOf(canvas, 'high').shown, false);
+  assert.equal(markOf(canvas, 'low').shown, false);
+  view.updateLast(bar(103, 46, 70, 46, 70));
+  assert.equal(markOf(canvas, 'high').text, formatPrice(57)); // not placed while off
+  view.setHighLow(true);
+  assert.equal(markOf(canvas, 'high').shown, true);
+  assert.equal(markOf(canvas, 'high').text, formatPrice(70));
+});
+
+test('a tag is measured only when its text changes', () => {
+  const { view, canvas } = setup({ box: TAG });
+  view.setHighLow(true);
+  view.setMode('line');
+  view.setBars(WALK);
+  const { node } = markOf(canvas, 'high');
+  const flushes = node.flushes;
+  assert.ok(flushes > 0);
+  view.setBars(WALK);
+  view.updateLast(bar(103, 46, 50, 46, 49));
+  assert.equal(node.flushes, flushes);
+  view.updateLast(bar(103, 46, 60, 46, 60));
+  assert.ok(node.flushes > flushes);
+});
+
+test('hovering leaves the marks as they are', () => {
+  const { view, chart, canvas, frame } = setup({ box: TAG });
+  view.setHighLow(true);
+  view.setMode('line');
+  view.setBars(WALK);
+  const before = { ...markOf(canvas, 'high'), node: null };
+  send(chart, pointer(2));
+  frame();
+  assert.equal(readout(canvas).shown, true);
+  assert.deepEqual({ ...markOf(canvas, 'high'), node: null }, before);
+});
+
+test('after destroy setHighLow does nothing', () => {
+  const { view, canvas } = setup({ box: TAG });
+  view.destroy();
+  view.setHighLow(true);
+  assert.equal(markOf(canvas, 'high'), undefined);
+});
+
+// ---- Averages: two thin lines on the shown chart only, never in the price range.
+const liveSeries = (chart) => chart.series.filter((series) => !chart.removed.includes(series));
+const points = (times, value) => times.map((time, index) => ({ time, value: value + index }));
+const LINES = { fast: points([100, 101, 102, 103], 50), slow: points([100, 101, 102, 103], 52) };
+
+test('averages are two 1 px lines, amber and violet, with no label, no price line and no say in the range', () => {
+  const { lib, view, chart } = setup();
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setAverageLines(LINES);
+  const [main, fast, slow] = liveSeries(chart);
+  assert.equal(main.options.lineWidth, 2);
+  assert.equal(fast.options.color, '#FBBF24');
+  assert.equal(slow.options.color, '#A78BFA');
+  for (const line of [fast, slow]) {
+    assert.equal(line.type, 'Line');
+    assert.equal(line.options.lineWidth, 1);
+    assert.equal(line.options.priceLineVisible, false);
+    assert.equal(line.options.lastValueVisible, false);
+    assert.equal(line.options.crosshairMarkerVisible, false);
+    assert.equal(line.options.autoscaleInfoProvider(), null); // the grid chart's range stays the same
+  }
+  assert.deepEqual(fast.data, LINES.fast);
+  assert.deepEqual(slow.data, LINES.slow);
+  assert.equal(liveSeries(gridOf(lib)).length, 1); // the grid chart never gets them
+});
+
+test('null takes the averages away; they come back when sent again', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setAverageLines(LINES);
+  const [, fast, slow] = liveSeries(chart);
+  view.setAverageLines(null);
+  assert.deepEqual(chart.removed, [fast, slow]);
+  assert.equal(liveSeries(chart).length, 1);
+  view.setAverageLines(null); // already gone: nothing
+  assert.equal(chart.removed.length, 2);
+  view.setAverageLines(LINES);
+  assert.equal(liveSeries(chart).length, 3);
+});
+
+test('a mode swap keeps the averages', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setAverageLines(LINES);
+  const [line, fast, slow] = liveSeries(chart);
+  view.setMode('candles');
+  assert.deepEqual(chart.removed, [line]);
+  assert.deepEqual(liveSeries(chart).slice(0, 2), [fast, slow]);
+  assert.deepEqual(fast.data, LINES.fast);
+});
+
+// The averages paint under the price line or the candles: the library paints a pane's series in
+// their order, and a series added later goes on top.
+test('averages switched on after the bars paint under the main series', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setAverageLines(LINES);
+  const [main, fast, slow] = liveSeries(chart);
+  assert.deepEqual(chart.order, [fast, slow, main]);
+  // Later sends of the points change nothing about the order.
+  const calls = chart.orderCalls.length;
+  view.setAverageLines(LINES);
+  assert.equal(chart.orderCalls.length, calls);
+  assert.deepEqual(chart.order, [fast, slow, main]);
+});
+
+test('a mode swap while the averages are on keeps them under the new main series', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setAverageLines(LINES);
+  const [, fast, slow] = liveSeries(chart);
+  view.setMode('candles');
+  const candles = liveSeries(chart).at(-1);
+  assert.equal(candles.type, 'Candlestick');
+  assert.deepEqual(chart.order, [fast, slow, candles]);
+  view.setMode('line');
+  assert.deepEqual(chart.order, [fast, slow, liveSeries(chart).at(-1)]);
+});
+
+test('averages sent before any mode still end up under the main series once it comes', () => {
+  const { view, chart } = setup();
+  view.setAverageLines(LINES);
+  view.setMode('line');
+  const [fast, slow, main] = liveSeries(chart);
+  assert.equal(main.options.lineWidth, 2);
+  assert.deepEqual(chart.order, [fast, slow, main]);
+});
+
+test('with the averages off the order is never touched', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setMode('candles');
+  assert.deepEqual(chart.orderCalls, []);
+});
+
+test('average points at times the chart does not draw are left out, so the time scale stays the bars\'', () => {
+  const { lib, view, chart } = setup();
+  view.setMode('line');
+  view.setBars(WALK);
+  view.setAverageLines({ fast: points([99, 100, 103, 104], 1), slow: [] });
+  const [, fast] = liveSeries(chart);
+  assert.deepEqual(fast.data.map((point) => point.time), [100, 103]);
+  // New bars: the averages lose their stale points before the bars are drawn, never after.
+  lib.events.length = 0;
+  view.setBars([bar(102, 1, 1, 1, 1), bar(103, 1, 1, 1, 1), bar(104, 1, 1, 1, 1)]);
+  assert.deepEqual(fast.data.map((point) => point.time), [103]);
+  const order = lib.events.map(([, series]) => series);
+  assert.ok(order.indexOf(fast) < order.indexOf(liveSeries(chart)[0]));
+});
+
+test('updateAverageLines moves only the newest points, for the newest bar', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  assert.doesNotThrow(() => view.updateAverageLines({ fast: { time: 103, value: 1 }, slow: null })); // none yet
+  view.setBars(WALK);
+  view.setAverageLines(LINES);
+  const [, fast, slow] = liveSeries(chart);
+  view.updateAverageLines({ fast: { time: 103, value: 60 }, slow: { time: 103, value: 61 } });
+  view.updateAverageLines({ fast: { time: 102, value: 1 }, slow: null }); // not the newest bar
+  view.updateAverageLines({ fast: null, slow: { time: 103, value: 62 } });
+  assert.deepEqual(fast.updates, [{ time: 103, value: 60 }]);
+  assert.deepEqual(slow.updates, [
+    { time: 103, value: 61 },
+    { time: 103, value: 62 },
+  ]);
+  view.updateLast(bar(104, 1, 1, 1, 1)); // a new bar: its points may follow
+  view.updateAverageLines({ fast: { time: 104, value: 63 }, slow: null });
+  assert.deepEqual(fast.updates.at(-1), { time: 104, value: 63 });
+});
+
+test('after destroy the averages calls do nothing', () => {
+  const { view, chart } = setup();
+  view.setMode('line');
+  view.destroy();
+  view.setAverageLines(LINES);
+  view.updateAverageLines({ fast: { time: 103, value: 1 }, slow: null });
+  assert.equal(chart.series.length, 1);
+});
+
+// ---- Whale pops. Times in ms; WALK's bars start at 100 s, 101 s, 102 s and 103 s.
+const MIN = 100000;
+const pop = (key, more = {}) => ({ key, coin: 'BTC-USD', side: 'buy', usd: MIN, price: 50, time: 101500, ...more });
+const px = (value) => `${Math.round(value * 10) / 10}px`;
+
+function popOf(canvas, key) {
+  // The fake's remove() only marks a node; a removed pop is gone from the page.
+  const node = canvas.children.find((child) => child.dataset.key === key && !child.removed);
+  if (node === undefined) return undefined;
+  const [circle, label] = node.children;
+  const property = (name) => node.style.getPropertyValue(`--pop-${name}`);
+  return {
+    node,
+    circle,
+    side: node.dataset.side,
+    label: label.textContent,
+    x: property('x'),
+    y: property('y'),
+    size: property('size'),
+    state: ['is-new', 'is-settled', 'is-off', 'is-label-left'].filter((name) => node.classList.contains(name)),
+  };
+}
+
+function popSetup(options = {}) {
+  const context = setup({ box: TAG, ...options });
+  context.view.setMode('line');
+  context.view.setBars(WALK);
+  context.clock.advance(102000); // half a second after the pop below
+  return context;
+}
+
+test('a pop is a circle at its bar and price, sized by its dollars, with the amount beside it', () => {
+  const { view, canvas } = popSetup();
+  view.setPops([pop('a')], MIN);
+  const shown = popOf(canvas, 'a');
+  assert.equal(shown.node.className.split(' ')[0], 'chart-pop');
+  assert.equal(shown.circle.className, 'chart-pop-circle');
+  assert.equal(shown.side, 'buy');
+  assert.equal(shown.label, formatUsdShort(MIN));
+  assert.equal(shown.x, '15px'); // bar 1 holds 101.5 s
+  assert.equal(shown.y, '500px'); // price 50
+  assert.equal(shown.size, '18px');
+  assert.deepEqual(shown.state, ['is-new']);
+  // After the library's element, under the hover readout.
+  assert.deepEqual(canvas.children.slice(-2).map((child) => child.className), ['chart-hover-dot', 'chart-hover-tag']);
+});
+
+test('one element per pop, kept across calls so its animation never restarts', () => {
+  const { view, canvas } = popSetup();
+  view.setPops([pop('a')], MIN);
+  const first = popOf(canvas, 'a').node;
+  view.setPops([pop('a', { usd: 400000 }), pop('b', { side: 'sell', time: 102100 })], MIN);
+  const grown = popOf(canvas, 'a');
+  assert.equal(grown.node, first);
+  assert.equal(grown.label, formatUsdShort(400000));
+  assert.equal(grown.size, px(popDiameter(400000, MIN)));
+  assert.equal(popOf(canvas, 'b').side, 'sell');
+  assert.equal(popOf(canvas, 'b').x, '25px');
+  view.setPops([pop('b', { side: 'sell', time: 102100 })], MIN);
+  assert.equal(first.removed, true);
+  assert.equal(popOf(canvas, 'a'), undefined);
+  view.setPops([], MIN);
+  assert.equal(canvas.children.filter((child) => child.classList.contains('chart-pop') && !child.removed).length, 0);
+});
+
+test('8 s after the pop\'s own time it settles; a pop already older than that starts settled', () => {
+  const { view, canvas, clock } = popSetup();
+  view.setPops([pop('a')], MIN);
+  assert.equal(POP_SETTLE_MS, 8000);
+  clock.advance(7499); // 101.5 s + 8 s = 109.5 s
+  assert.deepEqual(popOf(canvas, 'a').state, ['is-new']);
+  clock.advance(1);
+  assert.ok(popOf(canvas, 'a').state.includes('is-settled'));
+  view.setPops([pop('a'), pop('old', { time: 100000 })], MIN);
+  assert.deepEqual(popOf(canvas, 'old').state, ['is-settled']); // no pop-in for an old one
+});
+
+test('a pop before the first drawn bar, or priced outside the pane, is not shown until it fits again', () => {
+  const { view, canvas } = popSetup();
+  view.setPops([pop('early', { time: 99500 }), pop('high', { price: 200 })], MIN);
+  assert.ok(popOf(canvas, 'early').state.includes('is-off'));
+  assert.ok(popOf(canvas, 'high').state.includes('is-off'));
+  const node = popOf(canvas, 'early').node;
+  view.setBars([bar(99, 50, 50, 50, 50), ...WALK]); // zoomed out: its bar is in view again
+  assert.equal(popOf(canvas, 'early').node, node);
+  assert.equal(popOf(canvas, 'early').state.includes('is-off'), false);
+  assert.equal(popOf(canvas, 'early').x, '5px');
+});
+
+test('the amount flips left of the circle near the right edge', () => {
+  const { view, chart, canvas } = popSetup();
+  view.setPops([pop('a')], MIN);
+  assert.equal(popOf(canvas, 'a').state.includes('is-label-left'), false);
+  chart.pane = { width: 80, height: 592 }; // 15 + 9 + gap + 60 runs past 80
+  for (const handler of chart.sizeHandlers) handler();
+  assert.ok(popOf(canvas, 'a').state.includes('is-label-left'));
+});
+
+test('pops follow size, mode, new bars and a new minimum', () => {
+  const { view, chart, canvas } = popSetup();
+  view.setPops([pop('a')], MIN);
+  chart.scale = 20;
+  for (const handler of chart.sizeHandlers) handler();
+  assert.equal(popOf(canvas, 'a').x, '25px');
+  chart.scale = 30;
+  view.setMode('candles');
+  assert.equal(popOf(canvas, 'a').x, '35px');
+  chart.scale = 40;
+  view.updateLast(bar(103, 46, 50, 46, 49));
+  assert.equal(popOf(canvas, 'a').x, '45px');
+  view.setPops([pop('a')], 25000);
+  assert.equal(popOf(canvas, 'a').size, px(popDiameter(MIN, 25000)));
+});
+
+// Two pops in one bar would draw their amounts on top of each other: only the newest keeps it.
+const labelHidden = (canvas, key) => popOf(canvas, key).node.classList.contains('is-label-hidden');
+
+test('pops in one bar: only the newest shows its amount; pops in other bars keep theirs', () => {
+  const { view, canvas } = popSetup();
+  view.setPops([pop('a'), pop('b', { time: 101800 }), pop('c', { time: 102200 })], MIN);
+  assert.equal(labelHidden(canvas, 'a'), true); // bar 1, older than b
+  assert.equal(labelHidden(canvas, 'b'), false); // bar 1, the newest there
+  assert.equal(labelHidden(canvas, 'c'), false); // bar 2, alone
+  assert.equal(popOf(canvas, 'a').label, formatUsdShort(MIN)); // the text stays, only hidden
+  // The newer one gone: the older one shows its amount again.
+  view.setPops([pop('a'), pop('c', { time: 102200 })], MIN);
+  assert.equal(labelHidden(canvas, 'a'), false);
+});
+
+test('a settled pop does not hide a newer neighbour, nor is hidden by one', () => {
+  const { view, canvas, clock } = popSetup();
+  view.setPops([pop('old', { time: 101000 })], MIN);
+  clock.advance(7000); // 'old' settles at 109 s
+  assert.ok(popOf(canvas, 'old').node.classList.contains('is-settled'));
+  view.setPops([pop('old', { time: 101000 }), pop('new', { time: 101900 })], MIN);
+  assert.equal(labelHidden(canvas, 'new'), false);
+  assert.equal(labelHidden(canvas, 'old'), false); // already faded by is-settled
+});
+
+test('the bar a pop lands in follows new bars: zoomed out, two bars become one', () => {
+  const { view, canvas } = popSetup();
+  view.setPops([pop('a'), pop('b', { time: 102200 })], MIN);
+  assert.equal(labelHidden(canvas, 'a'), false);
+  // One bar from 100 s on (a wider size): both pops are in it now.
+  view.setBars([bar(100, 50, 58, 45, 49)]);
+  assert.equal(labelHidden(canvas, 'a'), true);
+  assert.equal(labelHidden(canvas, 'b'), false);
+});
+
+test('destroy stops the settle timers, and later pops do nothing', () => {
+  const { view, canvas, clock } = popSetup();
+  view.setPops([pop('a')], MIN);
+  assert.equal(clock.pending(), 1);
+  view.destroy();
+  assert.equal(clock.pending(), 0);
+  view.setPops([pop('b')], MIN);
+  assert.equal(popOf(canvas, 'b'), undefined);
+});
+
+// ---- Alerts: a dashed line and a tag per level, DOM over the chart. In the fake, y = 1000 - 10 *
+// price, so price 50 is at y 500 in the 1042 x 592 pane; tags are 60 x 20.
+const alert = (id, price) => ({ id, coin: 'SOL-USD', price });
+
+function alertOf(canvas, id) {
+  const node = canvas.children.find((child) => child.dataset.id === id && !child.removed);
+  if (node === undefined) return undefined;
+  const [line, tag] = node.children;
+  const [bell, price, arrow, button] = tag.children;
+  const property = (name) => node.style.getPropertyValue(`--alert-${name}`);
+  return {
+    node,
+    line,
+    tag,
+    bell,
+    button,
+    text: price.textContent,
+    arrow: arrow.textContent,
+    pin: node.dataset.pin ?? null,
+    off: node.classList.contains('is-off'),
+    y: property('y'),
+    width: property('w'),
+    x: property('x'),
+    top: property('top'),
+  };
+}
+
+function alertSetup(callbacks = {}) {
+  const context = setup({ box: TAG, callbacks });
+  context.view.setMode('line');
+  context.view.setBars(WALK);
+  return context;
+}
+
+test('with no alerts the chart draws as before, and adds nothing', () => {
+  const { view, chart, canvas } = alertSetup();
+  view.setAlerts([]);
+  assert.deepEqual(
+    canvas.children.map((child) => child.className),
+    ['chart-grid', 'chart-hover-dot', 'chart-hover-tag'],
+  );
+  assert.equal(chart.dblHandlers.size, 0); // no callbacks given: no double-click either
+  assert.equal(liveSeries(chart).length, 1);
+});
+
+test('an alert is a dashed line across the plot at its level and a tag at the right end, under the hover readout', () => {
+  const { view, chart, lib, canvas } = alertSetup();
+  view.setAlerts([alert('a', 50)]);
+  const shown = alertOf(canvas, 'a');
+  assert.equal(shown.node.className, 'chart-alert');
+  assert.equal(shown.line.className, 'chart-alert-line');
+  assert.equal(shown.tag.className, 'chart-alert-tag');
+  assert.equal(shown.bell.className, 'chart-alert-bell');
+  assert.equal(shown.bell.getAttribute('aria-hidden'), 'true');
+  assert.equal(shown.text, formatPrice(50));
+  assert.equal(shown.arrow, '');
+  assert.equal(shown.pin, null);
+  assert.equal(shown.off, false);
+  assert.equal(shown.y, '500px');
+  assert.equal(shown.width, '1042px'); // the plot only, never over the price axis
+  assert.equal(shown.x, `${1042 - 60 - ALERT_EDGE_PX}px`);
+  assert.equal(shown.top, '490px'); // centred on the line
+  assert.equal(shown.button.tag, 'button');
+  assert.equal(shown.button.type, 'button');
+  assert.equal(shown.button.className, 'chart-alert-remove');
+  assert.equal(shown.button.textContent, '×');
+  assert.equal(shown.button.getAttribute('aria-label'), 'Remove the alert at $50.00');
+  assert.deepEqual(canvas.children.slice(-2).map((child) => child.className), ['chart-hover-dot', 'chart-hover-tag']);
+  // DOM only: no series and no price line, so neither chart's price range can move.
+  assert.equal(liveSeries(chart).length, 1);
+  assert.equal(liveSeries(gridOf(lib)).length, 1);
+});
+
+test('a level above or below the view pins its tag to that edge with an arrow, and draws no line', () => {
+  const { view, canvas } = alertSetup();
+  view.setAlerts([alert('up', 200), alert('down', 10)]);
+  const above = alertOf(canvas, 'up');
+  assert.equal(above.pin, 'top');
+  assert.equal(above.arrow, '▲');
+  assert.equal(above.top, `${ALERT_EDGE_PX}px`);
+  const below = alertOf(canvas, 'down');
+  assert.equal(below.pin, 'bottom');
+  assert.equal(below.arrow, '▼');
+  assert.equal(below.top, `${592 - 20 - ALERT_EDGE_PX}px`);
+  assert.equal(below.button.getAttribute('aria-label'), 'Remove the alert at $10.00');
+});
+
+test('several pinned tags at one edge sit side by side', () => {
+  const { view, canvas } = alertSetup();
+  view.setAlerts([alert('far', 300), alert('near', 200)]);
+  assert.equal(alertOf(canvas, 'near').x, `${1042 - ALERT_EDGE_PX - 60}px`);
+  assert.equal(alertOf(canvas, 'far').x, `${1042 - ALERT_EDGE_PX - 60 - ALERT_TAG_GAP_PX - 60}px`);
+});
+
+test('elements are kept per alert across calls; a gone alert is removed', () => {
+  const { view, canvas } = alertSetup();
+  view.setAlerts([alert('a', 50), alert('b', 55)]);
+  const first = alertOf(canvas, 'a').node;
+  view.setAlerts([alert('a', 50), alert('b', 55), alert('c', 45)]);
+  assert.equal(alertOf(canvas, 'a').node, first);
+  view.setAlerts([alert('b', 55)]);
+  assert.equal(first.removed, true);
+  assert.equal(alertOf(canvas, 'a'), undefined);
+  view.setAlerts([]);
+  assert.equal(canvas.children.filter((child) => child.className === 'chart-alert' && !child.removed).length, 0);
+});
+
+test('bad entries are skipped', () => {
+  const { view, canvas } = alertSetup();
+  assert.doesNotThrow(() => view.setAlerts([null, { id: 'x' }, { id: 'y', price: -1 }, { price: 5 }, alert('ok', 50)]));
+  assert.deepEqual(
+    canvas.children.filter((child) => child.className === 'chart-alert').map((child) => child.dataset.id),
+    ['ok'],
+  );
+  assert.doesNotThrow(() => view.setAlerts(null));
+});
+
+test('the tag\'s remove button asks to remove that alert', () => {
+  const removed = [];
+  const { view, canvas } = alertSetup({ onAlertRemove: (id) => removed.push(id) });
+  view.setAlerts([alert('a', 50)]);
+  alertOf(canvas, 'a').button.fire('click');
+  assert.deepEqual(removed, ['a']);
+});
+
+// ---- Focus when a tag goes. Its × is a button; removing the tag that held the focus would drop a
+// keyboard user on <body>.
+
+// A document whose elements take focus, for the tests below.
+function focusDoc(box) {
+  const doc = {
+    activeElement: null,
+    createElement(tag) {
+      const node = fakeNode(tag, box);
+      node.focus = () => {
+        doc.activeElement = node;
+      };
+      node.blur = () => {
+        if (doc.activeElement === node) doc.activeElement = null;
+      };
+      return node;
+    },
+  };
+  return doc;
+}
+
+// Like the page: the × asks main.js, which removes the alert and sends the list back.
+function focusSetup(start) {
+  const doc = focusDoc(TAG);
+  let list = start;
+  const gone = [];
+  const context = setup({
+    box: TAG,
+    doc,
+    callbacks: {
+      onAlertRemove: (id) => {
+        list = list.filter((entry) => entry.id !== id);
+        context.view.setAlerts(list);
+      },
+      onAlertFocusGone: () => gone.push('chips'),
+    },
+  });
+  context.view.setMode('line');
+  context.view.setBars(WALK);
+  context.view.setAlerts(list);
+  // A keyboard press: the button has focus and the click has no pointer detail.
+  const pressFromKeyboard = (id) => {
+    const { button } = alertOf(context.canvas, id);
+    button.focus();
+    button.fire('click', { detail: 0 });
+  };
+  return { ...context, doc, gone, pressFromKeyboard };
+}
+
+test("a tag removed from the keyboard hands the focus to the next tag's ×", () => {
+  const { canvas, doc, gone, pressFromKeyboard } = focusSetup([alert('a', 50), alert('b', 52), alert('c', 54)]);
+  pressFromKeyboard('b');
+  assert.equal(alertOf(canvas, 'b'), undefined);
+  assert.equal(doc.activeElement, alertOf(canvas, 'c').button);
+  assert.deepEqual(gone, []);
+});
+
+test('the last tag in order hands the focus back to the one before it', () => {
+  const { canvas, doc, pressFromKeyboard } = focusSetup([alert('a', 50), alert('b', 52)]);
+  pressFromKeyboard('b');
+  assert.equal(doc.activeElement, alertOf(canvas, 'a').button);
+});
+
+test("the only tag hands the focus to the chart's chips (onAlertFocusGone)", () => {
+  const { gone, pressFromKeyboard } = focusSetup([alert('a', 50)]);
+  pressFromKeyboard('a');
+  assert.deepEqual(gone, ['chips']);
+});
+
+test('a tag the library cannot place (hidden) never takes the focus', () => {
+  const { chart, gone, pressFromKeyboard } = focusSetup([alert('a', 50), alert('b', 52), alert('c', 54)]);
+  chart.noCoordinates = true; // a and c are hidden once placed again
+  pressFromKeyboard('b');
+  assert.deepEqual(gone, ['chips']);
+});
+
+test('a × pressed with the mouse moves no focus', () => {
+  const { canvas, doc, gone } = focusSetup([alert('a', 50), alert('b', 52)]);
+  const { button } = alertOf(canvas, 'a');
+  button.focus(); // the browser focuses a clicked button
+  button.fire('click', { detail: 1 });
+  assert.equal(alertOf(canvas, 'a'), undefined);
+  assert.equal(doc.activeElement, null);
+  assert.deepEqual(gone, []);
+});
+
+test('a tag that goes without the focus (fired, or removed in the panel) moves no focus', () => {
+  const { canvas, doc, view, gone } = focusSetup([alert('a', 50), alert('b', 52)]);
+  const elsewhere = doc.createElement('button');
+  elsewhere.focus();
+  view.setAlerts([alert('b', 52)]);
+  assert.equal(doc.activeElement, elsewhere);
+  view.setAlerts([]);
+  assert.equal(doc.activeElement, elsewhere);
+  assert.deepEqual(gone, []);
+  assert.equal(alertOf(canvas, 'b'), undefined);
+});
+
+test('a tag that fires while its × has the focus hands it on too', () => {
+  const { canvas, doc, view } = focusSetup([alert('a', 50), alert('b', 52)]);
+  alertOf(canvas, 'a').button.focus();
+  view.setAlerts([alert('b', 52)]);
+  assert.equal(doc.activeElement, alertOf(canvas, 'b').button);
+});
+
+test('alerts follow size, mode, new bars and the newest bar', () => {
+  const { view, chart, canvas } = alertSetup();
+  view.setAlerts([alert('a', 50)]);
+  chart.pane = { width: 800, height: 400 }; // 500 is now below the plot
+  for (const handler of chart.sizeHandlers) handler();
+  assert.equal(alertOf(canvas, 'a').pin, 'bottom');
+  assert.equal(alertOf(canvas, 'a').x, `${800 - ALERT_EDGE_PX - 60}px`);
+  chart.pane = { width: 1042, height: 592 };
+  view.setMode('candles');
+  assert.equal(alertOf(canvas, 'a').pin, null);
+  assert.equal(alertOf(canvas, 'a').y, '500px');
+  chart.pane = { width: 900, height: 592 };
+  view.setBars(WALK);
+  assert.equal(alertOf(canvas, 'a').width, '900px');
+  chart.pane = { width: 700, height: 592 };
+  view.updateLast(bar(103, 46, 50, 46, 49));
+  assert.equal(alertOf(canvas, 'a').width, '700px');
+});
+
+test('an alert the library cannot place is hidden, never written as NaN; before any series, too', () => {
+  const { view, chart, canvas } = alertSetup();
+  view.setAlerts([alert('a', 50)]);
+  chart.noCoordinates = true;
+  view.setBars(WALK);
+  const hidden = alertOf(canvas, 'a');
+  assert.equal(hidden.off, true);
+  for (const value of [hidden.y, hidden.x, hidden.top, hidden.width]) assert.doesNotMatch(value, /NaN|null|undefined/);
+  chart.noCoordinates = false;
+  view.setBars(WALK);
+  assert.equal(alertOf(canvas, 'a').off, false);
+
+  const early = setup({ box: TAG });
+  early.view.setAlerts([alert('b', 50)]);
+  assert.equal(alertOf(early.canvas, 'b').off, true);
+  early.view.setMode('line');
+  early.view.setBars(WALK);
+  assert.equal(alertOf(early.canvas, 'b').off, false);
+});
+
+test('a tag is measured only when its text changes', () => {
+  const { view, chart, canvas } = alertSetup();
+  view.setAlerts([alert('a', 50)]);
+  const { tag } = alertOf(canvas, 'a');
+  const flushes = tag.flushes;
+  assert.ok(flushes > 0);
+  view.setBars(WALK);
+  view.setAlerts([alert('a', 50)]);
+  assert.equal(tag.flushes, flushes);
+  chart.pane = { width: 1042, height: 300 }; // pinned now: the arrow is new text
+  for (const handler of chart.sizeHandlers) handler();
+  assert.ok(tag.flushes > flushes);
+});
+
+test('a double-click in the plot asks for an alert at that height\'s price, rounded as shown', () => {
+  const requested = [];
+  const { chart } = alertSetup({ onAlertRequest: (price) => requested.push(price) });
+  assert.equal(chart.dblHandlers.size, 1);
+  const dbl = (point) => {
+    for (const handler of chart.dblHandlers) handler({ point });
+  };
+  dbl({ x: 300, y: 436.17 }); // price 56.383
+  assert.deepEqual(requested, [56.38]);
+  dbl(undefined); // on an axis: the library gives no point
+  dbl({ x: 1043, y: 100 }); // right of the plot
+  dbl({ x: 10, y: 593 }); // under the plot
+  dbl({ x: Number.NaN, y: 100 });
+  chart.noCoordinates = true;
+  dbl({ x: 10, y: 100 });
+  assert.deepEqual(requested, [56.38]);
+});
+
+test('a double-click before any series, or after destroy, asks nothing', () => {
+  const requested = [];
+  const { view, chart } = setup({ callbacks: { onAlertRequest: (price) => requested.push(price) } });
+  const [handler] = chart.dblHandlers;
+  handler({ point: { x: 10, y: 100 } });
+  view.destroy();
+  assert.equal(chart.dblHandlers.size, 0);
+  handler({ point: { x: 10, y: 100 } });
+  assert.deepEqual(requested, []);
+});
+
+test('after destroy setAlerts does nothing', () => {
+  const { view, canvas } = alertSetup();
+  view.destroy();
+  view.setAlerts([alert('a', 50)]);
+  assert.equal(alertOf(canvas, 'a'), undefined);
 });

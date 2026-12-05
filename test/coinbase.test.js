@@ -6,6 +6,7 @@ import {
   parseCandles,
   parseMessage,
   parseTrades,
+  rejectedProduct,
   subscribeMessage,
   tradesUrl,
 } from '../src/coinbase.js';
@@ -15,6 +16,9 @@ const TICKER = {
   product_id: 'SOL-USD',
   price: '107.67',
   open_24h: '107.34',
+  low_24h: '101.02',
+  high_24h: '109.50',
+  volume_24h: '2512345.67',
   time: '2026-10-14T03:23:27.316399Z',
 };
 const parse = (message) => parseMessage(JSON.stringify(message));
@@ -38,7 +42,26 @@ test('a ticker becomes a tick with real numbers', () => {
     price: 107.67,
     open24h: 107.34,
     time: Date.UTC(2026, 9, 14, 3, 23, 27, 316),
+    low24h: 101.02,
+    high24h: 109.5,
+    volume24h: 2512345.67,
   });
+});
+
+test('a ticker with missing or bad 24h low, high or volume still yields a tick, with nulls', () => {
+  const { low_24h: _low, high_24h: _high, volume_24h: _volume, ...bare } = TICKER;
+  const tick = parse(bare);
+  assert.equal(tick.price, 107.67);
+  assert.equal(tick.low24h, null);
+  assert.equal(tick.high24h, null);
+  assert.equal(tick.volume24h, null);
+  for (const bad of ['abc', '', '-1', 'Infinity', null, {}]) {
+    const odd = parse({ ...TICKER, low_24h: bad, high_24h: bad, volume_24h: bad });
+    assert.deepEqual([odd.low24h, odd.high24h, odd.volume24h], [null, null, null], JSON.stringify(bad));
+  }
+  assert.equal(parse({ ...TICKER, low_24h: '0' }).low24h, null);
+  // A market with no trades in a day has a real volume of zero.
+  assert.equal(parse({ ...TICKER, volume_24h: '0' }).volume24h, 0);
 });
 
 test('a ticker with a missing or zero open still yields a tick, with a null open', () => {
@@ -62,12 +85,42 @@ test('a heartbeat is recognised', () => {
   });
 });
 
-test('an error carries the message and the reason', () => {
+test('an error carries the message and the reason, and the product it rejected', () => {
   assert.deepEqual(parse({ type: 'error', message: 'Failed to subscribe', reason: 'GHOST-USD is not a valid product' }), {
     kind: 'error',
     message: 'Failed to subscribe: GHOST-USD is not a valid product',
+    rejected: 'GHOST-USD',
   });
-  assert.deepEqual(parse({ type: 'error' }), { kind: 'error', message: 'unknown error' });
+  assert.deepEqual(parse({ type: 'error' }), { kind: 'error', message: 'unknown error', rejected: null });
+  assert.equal(parse({ type: 'error', message: 'Failed to subscribe', reason: 'rate limited' }).rejected, null);
+});
+
+// Measured on the live feed (2026-12-04): a subscribe to BTC-USD and FAKE-USD gets this once per
+// channel, then a normal `subscriptions` message with BTC-USD alone.
+test('rejectedProduct reads the product a subscribe refused from the error text', () => {
+  assert.equal(rejectedProduct('Failed to subscribe', 'FAKE-USD is not a valid product'), 'FAKE-USD');
+  assert.equal(rejectedProduct('Failed to subscribe', 'ZEC2-USD is not a valid product'), 'ZEC2-USD');
+});
+
+test('rejectedProduct is null for any other error, reason or junk', () => {
+  const cases = [
+    ['Failed to subscribe', 'rate limited'],
+    ['Failed to subscribe', 'is not a valid product'],
+    ['Failed to subscribe', 'FAKE-USD is not a valid product, try again'],
+    ['Failed to subscribe', 'two words is not a valid product'],
+    ['Failed to subscribe', ' FAKE-USD is not a valid product'],
+    ['Failed to subscribe', 'fake-usd is not a valid product'],
+    ['Failed to subscribe', 'FAKEUSD is not a valid product'],
+    ['Something else', 'FAKE-USD is not a valid product'],
+    ['Failed to subscribe', ''],
+    ['Failed to subscribe', null],
+    [undefined, undefined],
+    [null, 'FAKE-USD is not a valid product'],
+    [42, {}],
+  ];
+  for (const [message, reason] of cases) {
+    assert.equal(rejectedProduct(message, reason), null, JSON.stringify([message, reason]));
+  }
 });
 
 test('other message types are not prices', () => {
@@ -85,6 +138,8 @@ test('junk frames are ignored without throwing', () => {
 const MATCH = {
   type: 'match',
   trade_id: 1001,
+  maker_order_id: 'ac928c66-ca53-498f-9c13-a110027a60e8',
+  taker_order_id: '132fb6ae-456b-4654-b4e0-d681ac05cea1',
   side: 'buy',
   size: '0.01',
   price: '107.70',
@@ -99,8 +154,34 @@ test('a match becomes a trade with the exchange time', () => {
     id: 'SOL-USD',
     price: 107.7,
     time: Date.UTC(2026, 9, 14, 3, 23, 28, 123),
+    size: 0.01,
+    side: 'sell',
+    taker: '132fb6ae-456b-4654-b4e0-d681ac05cea1',
+    replay: false,
   });
-  assert.deepEqual(parse({ ...MATCH, type: 'last_match' }), parse(MATCH));
+});
+
+// Coinbase sends `last_match` on every connect: the newest trade from before the subscribe. It is
+// the same trade as a match, marked as a replay, so the pressure and the whale pops can leave out a
+// trade they may already have counted, while the charts still fold it.
+test('a last_match is the same trade, marked as a replay', () => {
+  assert.deepEqual(parse({ ...MATCH, type: 'last_match' }), { ...parse(MATCH), replay: true });
+});
+
+test("a trade's side is the taker's: Coinbase names the maker's side, so it is flipped", () => {
+  assert.equal(parse({ ...MATCH, side: 'buy' }).side, 'sell');
+  assert.equal(parse({ ...MATCH, side: 'sell' }).side, 'buy');
+  for (const side of ['BUY', '', null, undefined, 1]) assert.equal(parse({ ...MATCH, side }).side, null, String(side));
+});
+
+test('a trade with a missing or bad size, side or taker is still a trade, with nulls', () => {
+  for (const size of ['abc', '', '0', '-1', null, undefined]) {
+    const trade = parse({ ...MATCH, size });
+    assert.equal(trade.kind, 'trade', String(size));
+    assert.equal(trade.price, 107.7);
+    assert.equal(trade.size, null);
+  }
+  for (const taker of ['', 42, null, undefined]) assert.equal(parse({ ...MATCH, taker_order_id: taker }).taker, null);
 });
 
 test('a match without a usable price, time or coin is ignored', () => {

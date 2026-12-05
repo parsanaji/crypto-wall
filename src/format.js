@@ -39,6 +39,33 @@ export function formatChange(price, open24h) {
   return { text: `▼ ${MINUS}${magnitude}%`, direction: 'down' };
 }
 
+// Short dollar amounts for chips and labels: $999, $1.5K, $250K, $1.2M, $1B. At most one decimal
+// and no trailing ".0". A value that rounds up to 1000 of its unit takes the next unit, so
+// $999,960 reads $1M, not $1000K. Anything that is not a number of dollars is the placeholder.
+const SHORT_UNITS = [
+  { size: 1, suffix: '' },
+  { size: 1e3, suffix: 'K' },
+  { size: 1e6, suffix: 'M' },
+  { size: 1e9, suffix: 'B' },
+];
+
+function scaledTo(value, index) {
+  const places = index === 0 ? 1 : 10;
+  return Math.round((value / SHORT_UNITS[index].size) * places) / places;
+}
+
+export function formatUsdShort(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return PLACEHOLDER;
+  let index = 0;
+  while (index < SHORT_UNITS.length - 1 && value >= SHORT_UNITS[index + 1].size) index += 1;
+  let scaled = scaledTo(value, index);
+  if (scaled >= 1000 && index < SHORT_UNITS.length - 1) {
+    index += 1;
+    scaled = scaledTo(value, index);
+  }
+  return `$${scaled}${SHORT_UNITS[index].suffix}`;
+}
+
 // Local wall-clock time as HH:MM:SS.
 export function formatClock(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';

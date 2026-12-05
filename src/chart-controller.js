@@ -1,8 +1,10 @@
 // One chart. It owns the shown series: loads history, folds live trades, redraws at most once per
 // animation frame (only the newest bars its zoom level covers), refills after a reconnect, dims
-// while its source is down, and keeps the Binance socket open only while Binance is shown. No DOM
-// and no network of its own: the renderer, the history loader, the Binance opener, frames, timers
-// and the clock are injected.
+// while its source is down, keeps the Binance socket open only while Binance is shown, and computes
+// the averages overlay when it is on, and tells a renderer that asks (setLoading) while history
+// loads. No DOM and no network of its own: the renderer, the history
+// loader, the Binance opener, frames, timers and the clock are injected.
+import { averageLines, newestAverages } from './averages.js';
 import { backoffDelay } from './backoff.js';
 import { createSeries } from './bars.js';
 import { INTERVALS, intervalById } from './intervals.js';
@@ -57,6 +59,14 @@ export function createChartController({
   let lateTrades = 0;
   let trend = null;
   let destroyed = false;
+  // The averages overlay is optional in a renderer: the row lines' sparkline view has no such calls,
+  // and the controller then never turns it on.
+  const canDrawAverages = typeof view.setAverageLines === 'function' && typeof view.updateAverageLines === 'function';
+  // A renderer may want to know while history loads (the solo and compare charts hold a half-drawn
+  // chart back until it is there, then fade it in); the row lines' sparkline view does not ask.
+  const tellsLoading = typeof view.setLoading === 'function';
+  let averages = false;
+  let averagesBefore = null; // the averages at the bar before the newest, for the cheap update
 
   function label() {
     if (source === 'coinbase') return `${coin.id} · Coinbase`;
@@ -70,6 +80,7 @@ export function createChartController({
   function setNote(next) {
     if (note === next) return;
     note = next;
+    if (tellsLoading) view.setLoading(note === 'loading');
     publishLabel();
   }
 
@@ -77,14 +88,29 @@ export function createChartController({
     view.setDim(isDown(source === 'coinbase' ? coinbaseState : binanceState));
   }
 
+  // Over every bar the series holds, so the extra bars warm the averages up; drawn for the bars in
+  // view only. Always after the bars they belong to.
+  function drawAverages(bars) {
+    const { fast, slow, before } = averageLines(bars, zoomBars(interval, zoom));
+    averagesBefore = before;
+    view.setAverageLines({ fast, slow });
+  }
+
   function draw() {
     frame = null;
     if (needsFull) {
       // Zoom draws only the newest part; the series still holds every shown bar and more.
-      view.setBars(series.bars().slice(-zoomBars(interval, zoom)));
+      const bars = series.bars();
+      view.setBars(bars.slice(-zoomBars(interval, zoom)));
+      if (averages) drawAverages(bars);
     } else if (needsLast) {
       const last = series.last();
       if (last !== null) view.updateLast(last);
+      if (last !== null && averages) {
+        const newest = newestAverages(averagesBefore, last);
+        if (newest === null) drawAverages(series.bars());
+        else view.updateAverageLines(newest);
+      }
     }
     needsFull = false;
     needsLast = false;
@@ -283,6 +309,20 @@ export function createChartController({
       if (destroyed || next === zoom) return;
       zoom = next;
       redrawAll();
+    },
+
+    // The averages overlay (EMA 9 and 21) on or off. On: drawn with the next full redraw. Off: taken
+    // away at once. A renderer without the averages calls keeps it off.
+    setAverages(on) {
+      const next = Boolean(on) && canDrawAverages;
+      if (destroyed || next === averages) return;
+      averages = next;
+      if (averages) {
+        redrawAll();
+        return;
+      }
+      averagesBefore = null;
+      view.setAverageLines(null);
     },
 
     setTrend(direction) {

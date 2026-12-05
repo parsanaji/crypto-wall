@@ -19,11 +19,38 @@ function toPositiveNumber(value) {
   return Number.isFinite(number) && number > 0 ? number : null;
 }
 
+// Volume can truly be zero, so zero stays a number; anything else bad becomes null.
+function toNonNegativeNumber(value) {
+  if (value === '0' || value === 0) return 0;
+  return toPositiveNumber(value);
+}
+
+// Coinbase's `side` names the maker's order. The taker is the side that moved the price, so it is
+// the opposite: a maker sell filled by a taker buy is a buy.
+const TAKER_SIDE = { buy: 'sell', sell: 'buy' };
+
+function takerSide(makerSide) {
+  return typeof makerSide === 'string' && Object.hasOwn(TAKER_SIDE, makerSide) ? TAKER_SIDE[makerSide] : null;
+}
+
+const toOrderId = (value) => (typeof value === 'string' && value !== '' ? value : null);
+
 // Coinbase timestamps carry microseconds. Date.parse is only specified for milliseconds.
 function toEpochMs(value) {
   if (typeof value !== 'string') return null;
   const ms = Date.parse(value.replace(/(\.\d{3})\d+/, '$1'));
   return Number.isNaN(ms) ? null : ms;
+}
+
+// A subscribe that names a product Coinbase does not list (a coin delisted since it was saved, or a
+// saved list edited by hand) is answered, once per channel, with
+// { type: 'error', message: 'Failed to subscribe', reason: 'FAKE-USD is not a valid product' };
+// the other products are subscribed as usual. Returns that product id, or null for any other error.
+const REJECTED_REASON = /^([A-Z0-9]+-[A-Z0-9]+) is not a valid product$/;
+
+export function rejectedProduct(message, reason) {
+  if (message !== 'Failed to subscribe' || typeof reason !== 'string') return null;
+  return REJECTED_REASON.exec(reason)?.[1] ?? null;
 }
 
 // Turns one raw socket message into a tick, a trade, a heartbeat, an error, or null for anything else.
@@ -46,19 +73,38 @@ export function parseMessage(raw) {
       price,
       open24h: toPositiveNumber(message.open_24h),
       time: toEpochMs(message.time),
+      low24h: toPositiveNumber(message.low_24h),
+      high24h: toPositiveNumber(message.high_24h),
+      volume24h: toNonNegativeNumber(message.volume_24h),
     };
   }
-  // One message per trade. `last_match` is the newest trade before the subscription, sent once.
+  // One message per trade. `last_match` is the newest trade before the subscription, sent on every
+  // connect, so after a reconnect it is a trade already seen: `replay` marks it (sums that count
+  // trades as they happen leave it out; the charts fold it like any other). Size, side and taker are
+  // extras: a trade without them still moves the price and the chart.
   if (message.type === 'match' || message.type === 'last_match') {
     const price = toPositiveNumber(message.price);
     const time = toEpochMs(message.time);
     if (typeof message.product_id !== 'string' || price === null || time === null) return null;
-    return { kind: 'trade', id: message.product_id, price, time };
+    return {
+      kind: 'trade',
+      id: message.product_id,
+      price,
+      time,
+      size: toPositiveNumber(message.size),
+      side: takerSide(message.side),
+      taker: toOrderId(message.taker_order_id),
+      replay: message.type === 'last_match',
+    };
   }
   if (message.type === 'heartbeat') return { kind: 'heartbeat' };
   if (message.type === 'error') {
     const parts = [message.message, message.reason].filter((part) => typeof part === 'string' && part !== '');
-    return { kind: 'error', message: parts.join(': ') || 'unknown error' };
+    return {
+      kind: 'error',
+      message: parts.join(': ') || 'unknown error',
+      rejected: rejectedProduct(message.message, message.reason),
+    };
   }
   return null;
 }
@@ -113,4 +159,40 @@ export function parseTrades(rows) {
   // those in exchange order.
   trades.sort((a, b) => a.time - b.time || a.id - b.id);
   return { trades: trades.map(({ price, time }) => ({ price, time })), cursor };
+}
+
+// ---- The catalog of coins the wall can show (coins.js): Coinbase's products and currency names.
+export const PRODUCTS_URL = `${COINBASE_REST_URL}/products`;
+export const CURRENCIES_URL = `${COINBASE_REST_URL}/currencies`;
+
+// A symbol the wall can use as a product id's base: capital letters and digits.
+const SYMBOL = /^[A-Z0-9]{1,15}$/;
+
+// The products a visitor can add: quoted in USD, online, trading, and not a dollar stablecoin
+// (USDT-USD and the like sit at $1.00 and are no use on the wall). Returns [{ id, symbol }] in the
+// order given; anything else in the list is skipped.
+export function parseUsdProducts(rows) {
+  if (!Array.isArray(rows)) return [];
+  const products = [];
+  for (const row of rows) {
+    if (row === null || typeof row !== 'object') continue;
+    const symbol = row.base_currency;
+    if (row.quote_currency !== 'USD' || row.status !== 'online') continue;
+    if (row.trading_disabled === true || row.fx_stablecoin === true) continue;
+    if (typeof symbol !== 'string' || !SYMBOL.test(symbol) || row.id !== `${symbol}-USD`) continue;
+    products.push({ id: row.id, symbol });
+  }
+  return products;
+}
+
+// Currency id to its name (`ETH` to `Ethereum`). An empty or missing name is left out.
+export function parseCurrencyNames(rows) {
+  const names = new Map();
+  if (!Array.isArray(rows)) return names;
+  for (const row of rows) {
+    if (row === null || typeof row !== 'object' || typeof row.id !== 'string') continue;
+    const name = typeof row.name === 'string' ? row.name.trim() : '';
+    if (name !== '') names.set(row.id, name);
+  }
+  return names;
 }

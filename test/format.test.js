@@ -5,6 +5,7 @@ import {
   formatChange,
   formatClock,
   formatPrice,
+  formatUsdShort,
   isNarrowChar,
   statusLabel,
   textWidthEm,
@@ -100,4 +101,32 @@ test('diffChars: compares from the right when a price gains or loses a digit', (
 
 test('diffChars: nothing is marked when there was no previous price', () => {
   assert.deepEqual(changedIndexes(diffChars(null, '$83,589.99')), []);
+});
+
+test('formatUsdShort: K, M and B with at most one decimal and no trailing .0', () => {
+  assert.equal(formatUsdShort(1234567), '$1.2M');
+  assert.equal(formatUsdShort(250000), '$250K');
+  assert.equal(formatUsdShort(1500), '$1.5K');
+  assert.equal(formatUsdShort(25000), '$25K');
+  assert.equal(formatUsdShort(1000), '$1K');
+  assert.equal(formatUsdShort(1000000000), '$1B');
+  assert.equal(formatUsdShort(2550000000), '$2.6B');
+});
+
+test('formatUsdShort: plain whole dollars under $1,000', () => {
+  assert.equal(formatUsdShort(999), '$999');
+  assert.equal(formatUsdShort(12.4), '$12');
+  assert.equal(formatUsdShort(0), '$0');
+});
+
+test('formatUsdShort: a value that rounds up to the next unit takes that unit', () => {
+  assert.equal(formatUsdShort(999.6), '$1K');
+  assert.equal(formatUsdShort(999960), '$1M');
+  assert.equal(formatUsdShort(999990000), '$1B');
+});
+
+test('formatUsdShort: placeholder for anything that is not a number of dollars', () => {
+  for (const value of [NaN, Infinity, -5, '1000', null, undefined]) {
+    assert.equal(formatUsdShort(value), '—', String(value));
+  }
 });

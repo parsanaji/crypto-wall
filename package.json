@@ -2,11 +2,11 @@
   "name": "crypto-wall",
   "version": "0.1.0",
   "private": true,
-  "description": "Fullscreen live BTC and SOL price wall fed by the Coinbase Exchange WebSocket.",
+  "description": "Fullscreen live crypto price wall (BTC, SOL and ZEC by default) fed by the Coinbase Exchange WebSocket.",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.js",
-    "start": "python3 -m http.server 4173 --bind 127.0.0.1"
+    "start": "node serve.mjs"
   },
   "engines": {
     "node": ">=22"

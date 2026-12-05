@@ -5,7 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Crypto Wall</title>
-  <link rel="icon" href="data:,">
+  <meta name="theme-color" content="#07080a">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Crypto Wall">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icons/favicon-64.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
@@ -13,9 +20,15 @@
 </head>
 <body>
   <main id="wall" class="wall" data-state="connecting">
-    <p class="boot-note">This page has to be served from localhost. Double-click <code>start.command</code> in the crypto-wall folder.</p>
+    <p class="boot-note">This page has to be served from localhost. Double-click <code>start.command</code> in the crypto-wall folder, or run <code>npm start</code> there.</p>
   </main>
   <p id="status" class="status" role="status"></p>
+  <button id="compare" class="control compare-button" type="button" aria-label="Compare coins" aria-pressed="false" title="Compare (V)">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 17l5-6 4 3 4-6 5 4"/>
+      <path d="M3 8l5 5 4-2 4 5 5-3"/>
+    </svg>
+  </button>
   <button id="fullscreen" class="control" type="button" aria-label="Fullscreen" aria-pressed="false" title="Fullscreen (F)">
     <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/>

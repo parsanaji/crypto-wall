@@ -4,8 +4,44 @@
 // canvas can replace this file by implementing the same calls: setMode, setBars, updateLast,
 // setTrend, setDim, destroy. The hover readout is drawn in here too, from the library's crosshair
 // events plus setBars and updateLast, so a replacement renderer must draw it as well.
-import { formatClock, formatPrice } from './format.js';
-import { barIndexAt, hoverMask, indexOfTime, screenKey } from './hover.js';
+//
+// On the line the readout rides the line: the dot sits at the pointer's own x, on the straight
+// segment the library draws between the two bars around it, the tag reads the price at that point
+// (hover.js pointOnLine), and the dim starts at the dot. A still pointer keeps its x while the bars
+// move under it (a trade, a new bar, a zoom, a resize), so the dot and the price follow the line
+// there. On candles the readout stays on the hovered candle, pinned to its time. Either way it is
+// written at most once per animation frame (requestFrame, injected like compare-view.js's), from
+// the newest pointer position and bars, and moved by translate only.
+//
+// The feature pack's chart overlays are drawn here as well, each off until it is asked for, so with
+// all of them off the chart is exactly the plain one: the high/low marks (setHighLow), the averages
+// (setAverageLines, updateAverageLines), the whale pops (setPops) and the alert lines (setAlerts).
+// The marks, the pops and the alerts are DOM after the library's element and before the hover
+// readout, outside the hover mask, and are placed again whenever the bars, the mode, the zoom (new
+// bars) or the chart's size change. The alert lines are DOM rather than the library's price lines,
+// so they can never widen the shown chart's price range away from the grid chart's. The averages
+// are two more series on the shown chart only, which never take part in its price range and never
+// hold a time the bars do not, so both charts keep the same scales; they paint under the price line
+// or the candles. Two pops in one bar show only the newest one's amount.
+//
+// A new size of either chart (a window resize, a phone turned) fits its bars to the new width again
+// at once; the library would otherwise keep the bar spacing until the next bar.
+//
+// The div is is-blank while nothing is drawn, and while the controller says the history is loading
+// (setLoading) for a chart not drawn yet, so styles.css fades the first whole drawing in (and the
+// new look after a swap of line and candles); later redraws of a drawn chart never fade.
+//
+// Alerts are set by a double-click in the plot: createChartView's optional onAlertRequest(price) gets
+// that height's price, rounded as formatPrice shows it, and onAlertRemove(id) hears a tag's ×. The
+// view never holds the list itself; main.js sends each change through setAlerts. When a tag goes
+// while its × has the keyboard focus, the focus moves to the next tag's × (else the one before);
+// with none left, onAlertFocusGone() lets main.js put it on the chart's chips. A × pressed with the
+// mouse drops its focus first, so a mouse press never moves the focus anywhere.
+import { placeAlertTags, roundAlertPrice } from './alerts.js';
+import { formatClock, formatPrice, formatUsdShort } from './format.js';
+import { barIndexAt, hoverMask, indexOfTime, pointOnLine, screenKey, segmentAround } from './hover.js';
+import { highLowMarks, placeTag } from './marks.js';
+import { POP_SETTLE_MS, barIndexAtTime, hiddenPopLabels, popDiameter, popLabelSide } from './whales.js';
 
 export const TREND_COLORS = Object.freeze({ up: '#34D399', down: '#F87171', flat: '#8E949E' });
 
@@ -19,6 +55,8 @@ const CANDLE_COLORS = Object.freeze({
   wickDownColor: TREND_COLORS.down,
   borderVisible: false,
 });
+// The averages overlay: EMA 9 amber, EMA 21 violet (view.js's legend uses the same two colours).
+export const AVERAGE_COLORS = Object.freeze({ fast: '#FBBF24', slow: '#A78BFA' });
 const TICK_TIME = 3; // Lightweight Charts' TickMarkType.Time
 const TICK_TIME_WITH_SECONDS = 4; // TickMarkType.TimeWithSeconds
 
@@ -33,8 +71,14 @@ function tickMarkLabel(time, type) {
 const linePoint = (bar) => ({ time: bar.time, value: bar.close });
 const candle = (bar) => ({ time: bar.time, open: bar.open, high: bar.high, low: bar.low, close: bar.close });
 
+// The look every chart on the wall shares (the compare chart, compare-view.js, draws with these too):
+// the axis text and the grid lines.
+export const CHART_TEXT = TEXT_DIM;
+export const CHART_GRID = GRID;
+
 // The options both charts share, so the grid chart's scales lay out exactly like the shown chart's.
-function chartOptions(lib, { textColor, gridColor, attributionLogo }) {
+// compare-view.js uses them as well, so its chart has the same fonts, axes and background.
+export function chartOptions(lib, { textColor, gridColor, attributionLogo }) {
   return {
     autoSize: true,
     layout: {
@@ -75,9 +119,54 @@ const HIDDEN_CANDLES = Object.freeze({
   lastValueVisible: false,
 });
 
-export function createChartView(container, { lib = globalThis.LightweightCharts, doc = globalThis.document } = {}) {
+// An average's line: thin, no axis label, no price line, no crosshair marker. It reports no
+// autoscale range, so the price range stays the bars' alone; the grid chart, which never draws the
+// averages, then keeps the same range and its grid lines stay on the axis labels.
+const averageOptions = (color) => ({
+  color,
+  lineWidth: 1,
+  priceLineVisible: false,
+  lastValueVisible: false,
+  crosshairMarkerVisible: false,
+  autoscaleInfoProvider: () => null,
+});
+const AVERAGE_KEYS = Object.freeze(['fast', 'slow']);
+
+const px = (value) => `${Math.round(value * 10) / 10}px`;
+// The hover readout moves by fractions of a pixel, so it keeps two decimals.
+const finePx = (value) => `${Math.round(value * 100) / 100}px`;
+
+// The alert tag's bell, in the fullscreen icon's stroke style.
+const BELL_SVG =
+  '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" ' +
+  'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>';
+const PIN_ARROWS = Object.freeze({ top: '▲', bottom: '▼' });
+// Fewer bars than this is no drawing yet: the one bar live trades make while the history loads would
+// show as a lone dot or candle, then the history would pop in around it.
+export const DRAWN_BARS = 2;
+const isPositive = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+export function createChartView(
+  container,
+  {
+    lib = globalThis.LightweightCharts,
+    doc = globalThis.document,
+    now = () => Date.now(),
+    setTimer = (fn, ms) => setTimeout(fn, ms),
+    clearTimer = (id) => clearTimeout(id),
+    requestFrame = (fn) => requestAnimationFrame(fn),
+    cancelFrame = (id) => cancelAnimationFrame(id),
+    onAlertRequest = null,
+    onAlertRemove = null,
+    onAlertFocusGone = null,
+  } = {},
+) {
+  // is-blank while nothing is drawn (fewer than DRAWN_BARS bars): styles.css hides the div then, so
+  // the first drawing after it is made, and after a new coin, size or source starts from empty,
+  // fades in instead of popping in. A swap of line and candles fades the new look in too.
   const canvas = doc.createElement('div');
-  canvas.className = 'chart-canvas';
+  canvas.className = 'chart-canvas is-blank';
   container.append(canvas);
   // The grid lives in a chart of its own under the shown one, so the hover dim (a mask on the shown
   // chart's element) fades only the line or the candles right of the hovered bar, never the grid.
@@ -97,7 +186,25 @@ export function createChartView(container, { lib = globalThis.LightweightCharts,
     const width = chart.priceScale('right').width();
     if (Number.isFinite(width) && width > 0) gridChart.applyOptions({ rightPriceScale: { minimumWidth: width } });
   }
-  chart.timeScale().subscribeSizeChange(syncScaleWidth);
+
+  // A new size keeps the library's bar spacing, so the bars would no longer fit the width (the oldest
+  // slide out of view, or a gap opens on the right) until the next new bar: fit them again at once.
+  // Each chart hears its own size change; nothing to fit before the first bars.
+  function refit(target) {
+    if (!destroyed && series !== null && bars.length > 0) target.timeScale().fitContent();
+  }
+
+  // A new size moves every bar and price on screen: the grid follows, and so do the overlays and the
+  // hover readout.
+  function onSizeChange() {
+    refit(chart);
+    syncScaleWidth();
+    placeOverlays();
+    schedulePlace();
+  }
+  chart.timeScale().subscribeSizeChange(onSizeChange);
+  const onGridSizeChange = () => refit(gridChart);
+  gridChart.timeScale().subscribeSizeChange(onGridSizeChange);
 
   // The hover readout: a dot and a price tag after the library's element, so they paint above it.
   // Only the canvas's classes and --hover-* properties and the tag's text are written here; styles.css
@@ -115,13 +222,47 @@ export function createChartView(container, { lib = globalThis.LightweightCharts,
   let gridSeries = null;
   let trend = 'flat';
   let bars = []; // what is drawn, so a mode swap can draw it again
-  let pinned = null; // the hovered bar's time: redraws keep the readout on it
+  let pointerX = null; // line: the last real pointer's x in the pane, kept while the pointer is still
+  let loading = false; // the controller is loading history for the shown series (setLoading)
+  let pinned = null; // candles: the hovered candle's time, so redraws keep the readout on it
   let lastKey = null; // the screen position of the last real pointer move
   let shown = false; // the readout is on (is-hovering)
+  let frame = null; // the animation frame that will place the readout, once asked for
+  const hoverStyles = new Map(); // the --hover-* values last written, so an unchanged one is not written again
+  let highLow = false;
+  let marks = null; // { high, low } tags, made the first time the marks are turned on
+  let averages = null; // { fast, slow } series and the points they hold, while the averages are on
+  const pops = new Map(); // pop key -> its element and state, kept across setPops calls
+  let popMin = 0; // the whale minimum the circles are sized from
+  const alertTags = new Map(); // alert id -> its line, its tag and their state, kept across setAlerts calls
 
   const toPoint = (bar) => (mode === 'candles' ? candle(bar) : linePoint(bar));
 
+  // The averages may only hold times the bars have: a time of their own would join the shown chart's
+  // time scale and pull it away from the grid chart's. So, before new bars are drawn, the averages
+  // drop the points the new bars lack (the controller sends their new points right after).
+  function trimAverages() {
+    if (averages === null) return;
+    const times = new Set(bars.map((bar) => bar.time));
+    for (const key of AVERAGE_KEYS) {
+      const kept = averages.points[key].filter((point) => times.has(point.time));
+      if (kept.length === averages.points[key].length) continue;
+      averages.points[key] = kept;
+      averages[key].setData(kept);
+    }
+  }
+
+  // The library paints a pane's series in their order, and a series added later goes on top. The
+  // averages must sit under the price line or the candles, whichever was added last.
+  function stackAverages() {
+    if (averages === null || series === null) return;
+    averages.fast.setSeriesOrder(0);
+    averages.slow.setSeriesOrder(1);
+    series.setSeriesOrder(2);
+  }
+
   function draw() {
+    trimAverages();
     const points = bars.map(toPoint);
     series.setData(points);
     gridSeries.setData(points);
@@ -130,46 +271,385 @@ export function createChartView(container, { lib = globalThis.LightweightCharts,
     syncScaleWidth();
   }
 
+  // Hidden while nothing is drawn; shown once there is a drawing and its history is not loading
+  // (the few bars live trades make meanwhile are a half-drawn chart). A later redraw of a drawn
+  // chart (a new bar, a refill after a reconnect) changes nothing here, so it never fades or
+  // flickers.
+  function syncBlank() {
+    if (series === null || bars.length < DRAWN_BARS) canvas.classList.add('is-blank');
+    else if (!loading) canvas.classList.remove('is-blank');
+  }
+
+  // A drawn chart in a new look: hidden, one style pass, then shown, so the new look fades in.
+  function fadeIn() {
+    if (!canvas.classList.contains('is-blank') && bars.length >= DRAWN_BARS) {
+      canvas.classList.add('is-blank');
+      void canvas.offsetWidth;
+    }
+    syncBlank();
+  }
+
   function hide() {
-    pinned = null;
     if (shown) canvas.classList.remove('is-hovering');
     shown = false;
   }
 
-  // Puts the dot, the dim's edge and the tag on the pinned bar, wherever the time scale has moved it.
-  function place() {
-    if (pinned === null || series === null) return hide();
+  // Forgets the pointer: the readout waits for the next real move.
+  function forget() {
+    pointerX = null;
+    pinned = null;
+    hide();
+  }
+
+  // At most one placement per animation frame, however many moves and trades come in before it.
+  function schedulePlace() {
+    if (frame === null && !destroyed) frame = requestFrame(onFrame);
+  }
+
+  function onFrame() {
+    frame = null;
+    if (!destroyed) place();
+  }
+
+  function writeHover(name, value) {
+    if (hoverStyles.get(name) === value) return;
+    hoverStyles.set(name, value);
+    canvas.style.setProperty(name, value);
+  }
+
+  // A bar's point on screen, as hover.js pointOnLine takes it.
+  function screenPoint(index) {
+    const close = bars[index].close;
+    return { x: chart.timeScale().logicalToCoordinate(index), y: series.priceToCoordinate(close), close };
+  }
+
+  // Line: the point on the drawn line at the pointer's x, the dim from the dot. Null when there is
+  // none to show.
+  function lineReadout() {
+    if (pointerX === null) return null;
+    const segment = segmentAround(bars.length, (index) => chart.timeScale().logicalToCoordinate(index), pointerX);
+    if (segment === null) return null;
+    const point = pointOnLine(pointerX, screenPoint(segment.left), screenPoint(segment.right));
+    return point === null ? null : { ...point, edgeX: point.x };
+  }
+
+  // Candles: the pinned candle's close, wherever the time scale has moved it, the dim from halfway
+  // to the next candle, so the hovered one stays bright. A pinned time that is gone forgets the pin.
+  function candleReadout() {
+    if (pinned === null) return null;
     const index = indexOfTime(bars, pinned);
-    if (index === -1) return hide();
-    const timeScale = chart.timeScale();
-    const x = timeScale.logicalToCoordinate(index);
-    const y = series.priceToCoordinate(bars[index].close);
-    // The dim starts at the dot; for candles, halfway to the next candle, so the hovered one stays bright.
-    const next = mode === 'candles' ? timeScale.logicalToCoordinate(index + 1) : x;
-    // The library gives null for a coordinate it cannot place: hide instead of writing a broken style.
-    if (![x, y, next].every(Number.isFinite)) return hide();
-    const edgeX = (x + next) / 2;
+    if (index === -1) {
+      pinned = null;
+      return null;
+    }
+    const { x, y, close } = screenPoint(index);
+    const next = chart.timeScale().logicalToCoordinate(index + 1);
+    if (![x, y, next].every(Number.isFinite)) return null;
+    return { x, y, price: close, edgeX: (x + next) / 2 };
+  }
+
+  // Puts the dot, the dim's edge and the tag where the pointer is now. The library gives null for a
+  // coordinate it cannot place: the readout hides then, instead of writing a broken style.
+  function place() {
+    if (series === null) return hide();
+    const point = mode === 'candles' ? candleReadout() : lineReadout();
+    if (point === null) return hide();
     const { width, height } = chart.paneSize();
-    canvas.style.setProperty('--hover-x', `${x}px`);
-    canvas.style.setProperty('--hover-y', `${y}px`);
-    canvas.style.setProperty('--hover-scale-w', `${chart.priceScale('right').width()}px`);
-    canvas.style.setProperty('--hover-mask', hoverMask({ edgeX, paneWidth: width, paneHeight: height }));
-    tag.textContent = formatPrice(bars[index].close);
+    writeHover('--hover-x', finePx(point.x));
+    writeHover('--hover-y', finePx(point.y));
+    writeHover('--hover-scale-w', `${chart.priceScale('right').width()}px`);
+    writeHover('--hover-mask', hoverMask({ edgeX: point.edgeX, paneWidth: width, paneHeight: height }));
+    const text = formatPrice(point.price);
+    if (tag.textContent !== text) tag.textContent = text;
     if (shown) return;
     void canvas.offsetWidth; // flush the new position first: the first placement never glides
     canvas.classList.add('is-hovering');
     shown = true;
   }
 
+  // ---- Overlays. Each element sits after the library's element and before the hover dot, so the
+  // hover readout paints over it and the hover mask (on the library's element only) never dims it.
+  function addOverlay(node) {
+    canvas.insertBefore(node, dot);
+  }
+
+  // Writes an overlay's custom property only when it changed: they are placed again on every frame
+  // that draws.
+  function writeStyle(entry, name, value) {
+    if (entry.styles.get(name) === value) return;
+    entry.styles.set(name, value);
+    entry.node.style.setProperty(name, value);
+  }
+
+  // High/low marks: two price tags, measured only when their text changes.
+  function makeMark(kind) {
+    const node = doc.createElement('div');
+    node.className = `chart-mark chart-mark-${kind}`;
+    node.hidden = true;
+    addOverlay(node);
+    return { node, styles: new Map(), text: null, width: 0, height: 0 };
+  }
+
+  function placeMark(tag, mark, side, pane) {
+    if (mark === null) {
+      tag.node.hidden = true;
+      return;
+    }
+    const text = formatPrice(mark.price);
+    if (tag.text !== text) {
+      tag.node.textContent = text;
+      tag.text = text;
+      tag.width = 0;
+    }
+    tag.node.hidden = false;
+    if (tag.width <= 0) {
+      tag.width = tag.node.offsetWidth;
+      tag.height = tag.node.offsetHeight;
+    }
+    const at = placeTag({
+      x: chart.timeScale().logicalToCoordinate(mark.index),
+      y: series.priceToCoordinate(mark.price),
+      width: tag.width,
+      height: tag.height,
+      paneWidth: pane.width,
+      paneHeight: pane.height,
+      side,
+    });
+    if (at === null) {
+      tag.node.hidden = true;
+      return;
+    }
+    writeStyle(tag, '--mark-x', px(at.left));
+    writeStyle(tag, '--mark-y', px(at.top));
+    writeStyle(tag, '--mark-caret', px(at.caret));
+    tag.node.classList.toggle('is-below', at.side === 'below');
+  }
+
+  function placeMarks() {
+    if (!highLow || marks === null) return;
+    const found = series === null ? null : highLowMarks(bars, mode);
+    const pane = chart.paneSize();
+    placeMark(marks.high, found === null ? null : found.high, 'above', pane);
+    placeMark(marks.low, found === null ? null : found.low, 'below', pane);
+  }
+
+  // Whale pops: one element per pop key, a circle and its amount. It pops in once, when made (CSS,
+  // is-new), and settles POP_SETTLE_MS after the pop's own time (is-settled), so a pop older than
+  // that when it is first shown starts settled.
+  function scheduleSettle(entry) {
+    if (entry.timer !== null) clearTimer(entry.timer);
+    entry.timer = null;
+    // At most the full 8 s: a pop time a little ahead of this computer's clock (the exchange's clock
+    // runs apart from it) must not keep a pop fresh for longer.
+    const left = Math.min(POP_SETTLE_MS, POP_SETTLE_MS - (now() - entry.pop.time));
+    if (left <= 0) {
+      entry.node.classList.add('is-settled');
+      return;
+    }
+    entry.timer = setTimer(() => {
+      entry.timer = null;
+      entry.node.classList.add('is-settled');
+    }, left);
+  }
+
+  function writePop(entry, pop) {
+    entry.pop = pop;
+    entry.node.dataset.side = pop.side === 'sell' ? 'sell' : 'buy';
+    const text = formatUsdShort(pop.usd);
+    if (entry.label.textContent !== text) {
+      entry.label.textContent = text;
+      entry.labelWidth = 0;
+    }
+  }
+
+  function makePop(pop) {
+    const node = doc.createElement('div');
+    node.className = 'chart-pop';
+    node.dataset.key = pop.key;
+    const circle = doc.createElement('span');
+    circle.className = 'chart-pop-circle';
+    const label = doc.createElement('span');
+    label.className = 'chart-pop-label';
+    node.append(circle, label);
+    const entry = { node, label, styles: new Map(), pop, labelWidth: 0, timer: null };
+    writePop(entry, pop);
+    if (now() - pop.time < POP_SETTLE_MS) node.classList.add('is-new');
+    scheduleSettle(entry);
+    addOverlay(node);
+    return entry;
+  }
+
+  function dropPop(entry) {
+    if (entry.timer !== null) clearTimer(entry.timer);
+    entry.timer = null;
+    entry.node.remove();
+  }
+
+  // Each pop at the bar that holds its time and at its price. One whose bar has left the view, or
+  // whose price is outside the pane, is hidden (not removed, so it comes back as it was).
+  function placePops() {
+    if (pops.size === 0 || series === null) return;
+    const pane = chart.paneSize();
+    const timeScale = chart.timeScale();
+    const placed = []; // the shown pops, for the one-amount-per-bar rule
+    for (const entry of pops.values()) {
+      const index = barIndexAtTime(bars, entry.pop.time);
+      const x = index === -1 ? null : timeScale.logicalToCoordinate(index);
+      const y = series.priceToCoordinate(entry.pop.price);
+      const inside =
+        Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x <= pane.width && y >= 0 && y <= pane.height;
+      entry.node.classList.toggle('is-off', !inside);
+      if (!inside) continue;
+      const diameter = popDiameter(entry.pop.usd, popMin);
+      writeStyle(entry, '--pop-x', px(x));
+      writeStyle(entry, '--pop-y', px(y));
+      writeStyle(entry, '--pop-size', px(diameter));
+      if (entry.labelWidth <= 0) entry.labelWidth = entry.label.offsetWidth;
+      const side = popLabelSide({ x, diameter, labelWidth: entry.labelWidth, paneWidth: pane.width });
+      entry.node.classList.toggle('is-label-left', side === 'left');
+      placed.push({ key: entry.pop.key, bar: index, time: entry.pop.time, settled: entry.node.classList.contains('is-settled') });
+    }
+    // In one bar the amounts would lie on top of each other: only the newest pop keeps its own.
+    const hidden = hiddenPopLabels(placed);
+    for (const entry of pops.values()) entry.node.classList.toggle('is-label-hidden', hidden.has(entry.pop.key));
+  }
+
+  // Alerts: one element per alert id, holding a dashed line across the plot and a tag at its right
+  // end (bell, price, a ▲ or ▼ while pinned, and ×). The element itself takes no pointer, so the
+  // chart underneath still gets the double-click; styles.css gives the tag's × the pointer back.
+  function writeAlert(entry, alert) {
+    entry.alert = alert;
+    const text = formatPrice(alert.price);
+    if (entry.text === text) return;
+    entry.text = text;
+    entry.price.textContent = text;
+    entry.button.setAttribute('aria-label', `Remove the alert at ${text}`);
+    entry.width = 0;
+  }
+
+  function makeAlert(alert) {
+    const node = doc.createElement('div');
+    node.className = 'chart-alert';
+    node.dataset.id = alert.id;
+    const line = doc.createElement('div');
+    line.className = 'chart-alert-line';
+    const box = doc.createElement('div');
+    box.className = 'chart-alert-tag';
+    const bell = doc.createElement('span');
+    bell.className = 'chart-alert-bell';
+    bell.setAttribute('aria-hidden', 'true');
+    bell.innerHTML = BELL_SVG;
+    const price = doc.createElement('span');
+    price.className = 'chart-alert-price';
+    const arrow = doc.createElement('span');
+    arrow.className = 'chart-alert-arrow';
+    arrow.setAttribute('aria-hidden', 'true');
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'chart-alert-remove';
+    button.textContent = '×';
+    box.append(bell, price, arrow, button);
+    node.append(line, box);
+    const entry = { node, box, price, arrow, button, styles: new Map(), alert, text: null, pin: null, width: 0, height: 0 };
+    button.addEventListener('click', (event) => {
+      if (event.detail > 0) button.blur();
+      if (typeof onAlertRemove === 'function') onAlertRemove(entry.alert.id);
+    });
+    writeAlert(entry, alert);
+    node.classList.add('is-off'); // until it is placed
+    addOverlay(node);
+    return entry;
+  }
+
+  // The ▲ or ▼ of a pinned tag is part of its text, so the tag is measured again when it changes.
+  function writePin(entry, pin) {
+    if (entry.pin === pin) return;
+    entry.pin = pin;
+    entry.arrow.textContent = pin === null ? '' : PIN_ARROWS[pin];
+    if (pin === null) delete entry.node.dataset.pin;
+    else entry.node.dataset.pin = pin;
+    entry.width = 0;
+  }
+
+  // Each alert at its level's height: in view, a line and a tag on it; above or below the view, no
+  // line and the tag pinned to that edge (alerts.js placeAlertTags lays them out). One the library
+  // cannot place is hidden (is-off), not removed, so it comes back as it was.
+  function placeAlerts() {
+    if (alertTags.size === 0) return;
+    const pane = series === null ? null : chart.paneSize();
+    const tags = [];
+    for (const entry of alertTags.values()) {
+      const y = pane === null ? null : series.priceToCoordinate(entry.alert.price);
+      if (!Number.isFinite(y)) {
+        entry.node.classList.add('is-off');
+        continue;
+      }
+      writePin(entry, y < 0 ? 'top' : y > pane.height ? 'bottom' : null);
+      if (entry.width <= 0) {
+        entry.width = entry.box.offsetWidth;
+        entry.height = entry.box.offsetHeight;
+      }
+      tags.push({ id: entry.alert.id, y, width: entry.width, height: entry.height });
+    }
+    if (tags.length === 0) return;
+    const placed = new Map(placeAlertTags({ tags, paneWidth: pane.width, paneHeight: pane.height }).map((at) => [at.id, at]));
+    for (const { id } of tags) {
+      const entry = alertTags.get(id);
+      const at = placed.get(id);
+      entry.node.classList.toggle('is-off', at === undefined);
+      if (at === undefined) continue;
+      if (at.line !== null) writeStyle(entry, '--alert-y', px(at.line));
+      writeStyle(entry, '--alert-w', px(pane.width));
+      writeStyle(entry, '--alert-x', px(at.left));
+      writeStyle(entry, '--alert-top', px(at.top));
+    }
+  }
+
+  // The tag at `from` in `order` (alert ids, as they were) went while its × had the focus: the next
+  // tag still shown takes it, else the one before, else onAlertFocusGone.
+  function passAlertFocus(order, from) {
+    const shown = (id) => alertTags.has(id) && !alertTags.get(id).node.classList.contains('is-off');
+    const next = order.slice(from + 1).find(shown) ?? order.slice(0, from).reverse().find(shown);
+    if (next !== undefined) alertTags.get(next).button.focus({ preventScroll: true });
+    else if (typeof onAlertFocusGone === 'function') onAlertFocusGone();
+  }
+
+  function placeOverlays() {
+    if (destroyed) return;
+    placeMarks();
+    placePops();
+    placeAlerts();
+  }
+
+  // A double-click inside the plot asks for an alert at that height's price. The library reports
+  // only presses on the plot itself (none on either axis, nor on an alert tag, which lies above its
+  // element), and a point outside the pane is refused here as well.
+  function onDblClick(param) {
+    if (destroyed || series === null || typeof onAlertRequest !== 'function') return;
+    const point = param?.point;
+    if (point === null || typeof point !== 'object' || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    const pane = chart.paneSize();
+    if (point.x < 0 || point.x > pane.width || point.y < 0 || point.y > pane.height) return;
+    const price = roundAlertPrice(series.coordinateToPrice(point.y));
+    if (price !== null) onAlertRequest(price);
+  }
+  const askForAlerts = typeof onAlertRequest === 'function';
+  if (askForAlerts) chart.subscribeDblClick(onDblClick);
+
+  // A real move takes the pointer's x (line) and the candle under it (candles). A library re-emit
+  // after a redraw, or a move re-sent at the same screen spot, keeps both: the readout is placed
+  // again on whatever the bars are now.
   function onCrosshairMove(param) {
     if (destroyed) return;
-    if (!param.point) return hide(); // left the pane (probe: also over either axis)
+    if (!param.point) return forget(); // left the pane (probe: also over either axis)
     const key = screenKey(param.sourceEvent);
-    if (key === null || key === lastKey) return place(); // a library re-emit or a re-sent move: keep the pin
-    lastKey = key;
-    const index = barIndexAt(bars.length, param.logical);
-    pinned = index === null ? null : bars[index].time;
-    place();
+    if (key !== null && key !== lastKey) {
+      lastKey = key;
+      pointerX = Number.isFinite(param.point.x) ? param.point.x : null;
+      const index = barIndexAt(bars.length, param.logical);
+      pinned = index === null ? null : bars[index].time;
+    }
+    schedulePlace();
   }
   chart.subscribeCrosshairMove(onCrosshairMove);
 
@@ -190,8 +670,11 @@ export function createChartView(container, { lib = globalThis.LightweightCharts,
           ? gridChart.addSeries(lib.CandlestickSeries, { ...HIDDEN_CANDLES })
           : gridChart.addSeries(lib.LineSeries, { ...HIDDEN_LINE });
       draw();
+      stackAverages();
+      fadeIn();
       canvas.classList.toggle('is-candles', mode === 'candles');
-      hide(); // the look changed: the readout waits for the next real move
+      forget(); // the look changed: the readout waits for the next real move
+      placeOverlays();
     },
 
     // The whole series, oldest first.
@@ -199,7 +682,9 @@ export function createChartView(container, { lib = globalThis.LightweightCharts,
       if (destroyed) return;
       bars = next.map((bar) => ({ ...bar }));
       if (series !== null) draw();
-      place();
+      syncBlank();
+      schedulePlace();
+      placeOverlays();
     },
 
     // The newest bar changed or was appended.
@@ -213,7 +698,10 @@ export function createChartView(container, { lib = globalThis.LightweightCharts,
         series.update(toPoint(bar));
         gridSeries.update(toPoint(bar));
       }
-      place();
+      syncBlank();
+      schedulePlace();
+      // The newest bar may be the new high or low, and a new extreme rescales the price axis.
+      placeOverlays();
     },
 
     // The line's color: the coin's 24h direction, like the glow. Candles keep green and red; the
@@ -229,16 +717,142 @@ export function createChartView(container, { lib = globalThis.LightweightCharts,
       if (!destroyed) canvas.classList.toggle('is-dim', Boolean(dim));
     },
 
+    // History for the shown series is loading (true) or done, loaded or failed (false). A chart
+    // with nothing drawn waits for it before it shows; a drawn one stays as it is.
+    setLoading(on) {
+      if (destroyed) return;
+      loading = Boolean(on);
+      syncBlank();
+    },
+
+    // The high/low marks (option highLow) on or off. The tags are made the first time they are
+    // turned on, so a chart that never shows them has none.
+    setHighLow(on) {
+      if (destroyed) return;
+      highLow = Boolean(on);
+      if (highLow && marks === null) marks = { high: makeMark('high'), low: makeMark('low') };
+      if (highLow) {
+        placeMarks();
+      } else if (marks !== null) {
+        marks.high.node.hidden = true;
+        marks.low.node.hidden = true;
+      }
+    },
+
+    // The averages: { fast, slow } point lists ({ time, value }) for the bars drawn, sent right after
+    // setBars; null takes both lines away. A mode swap keeps them.
+    setAverageLines(lines) {
+      if (destroyed) return;
+      if (lines === null || lines === undefined) {
+        if (averages === null) return;
+        chart.removeSeries(averages.fast);
+        chart.removeSeries(averages.slow);
+        averages = null;
+        return;
+      }
+      if (averages === null) {
+        averages = {
+          fast: chart.addSeries(lib.LineSeries, averageOptions(AVERAGE_COLORS.fast)),
+          slow: chart.addSeries(lib.LineSeries, averageOptions(AVERAGE_COLORS.slow)),
+          points: { fast: [], slow: [] },
+        };
+        stackAverages();
+      }
+      const times = new Set(bars.map((bar) => bar.time));
+      for (const key of AVERAGE_KEYS) {
+        const list = Array.isArray(lines[key]) ? lines[key] : [];
+        averages.points[key] = list.filter((point) => point !== null && times.has(point.time));
+        averages[key].setData(averages.points[key]);
+      }
+    },
+
+    // The newest averages ({ fast, slow }, each a point or null) after only the newest bar changed.
+    // A point for any other time than the newest bar's is ignored.
+    updateAverageLines(newest) {
+      if (destroyed || averages === null || newest === null || typeof newest !== 'object') return;
+      const last = bars[bars.length - 1];
+      for (const key of AVERAGE_KEYS) {
+        const point = newest[key];
+        if (last === undefined || point === null || point === undefined) continue;
+        if (point.time !== last.time || !Number.isFinite(point.value)) continue;
+        const points = averages.points[key];
+        if (points.length > 0 && points[points.length - 1].time === point.time) points[points.length - 1] = point;
+        else points.push(point);
+        averages[key].update(point);
+      }
+    },
+
+    // The coin's whale pops, newest last (the whole list each time; whales.js keeps it), and the
+    // current minimum, which sizes the circles. Pops already shown keep their element, so their
+    // animation never restarts; gone ones are removed.
+    setPops(list, minUsd) {
+      if (destroyed) return;
+      popMin = minUsd;
+      const keys = new Set();
+      for (const pop of Array.isArray(list) ? list : []) {
+        if (pop === null || typeof pop !== 'object' || typeof pop.key !== 'string') continue;
+        keys.add(pop.key);
+        const entry = pops.get(pop.key);
+        if (entry === undefined) {
+          pops.set(pop.key, makePop(pop));
+          continue;
+        }
+        const moved = entry.pop.time !== pop.time;
+        writePop(entry, pop);
+        if (moved && !entry.node.classList.contains('is-settled')) scheduleSettle(entry);
+      }
+      for (const [key, entry] of pops) {
+        if (keys.has(key)) continue;
+        dropPop(entry);
+        pops.delete(key);
+      }
+      placePops();
+    },
+
+    // The coin's alerts ({ id, price }, the whole list each time; alerts.js keeps it). Alerts already
+    // shown keep their element, so nothing flickers; gone ones are removed. An empty list adds nothing.
+    setAlerts(list) {
+      if (destroyed) return;
+      const ids = new Set();
+      for (const alert of Array.isArray(list) ? list : []) {
+        if (alert === null || typeof alert !== 'object' || typeof alert.id !== 'string' || !isPositive(alert.price)) continue;
+        if (ids.has(alert.id)) continue;
+        ids.add(alert.id);
+        const entry = alertTags.get(alert.id);
+        if (entry === undefined) alertTags.set(alert.id, makeAlert(alert));
+        else writeAlert(entry, alert);
+      }
+      const order = [...alertTags.keys()];
+      const focused = doc.activeElement ?? null;
+      let focusFrom = -1;
+      for (const [id, entry] of alertTags) {
+        if (ids.has(id)) continue;
+        if (focused !== null && entry.button === focused) focusFrom = order.indexOf(id);
+        entry.node.remove();
+        alertTags.delete(id);
+      }
+      placeAlerts();
+      if (focusFrom !== -1) passAlertFocus(order, focusFrom);
+    },
+
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      if (frame !== null) cancelFrame(frame);
+      frame = null;
       chart.unsubscribeCrosshairMove(onCrosshairMove);
-      chart.timeScale().unsubscribeSizeChange(syncScaleWidth);
+      if (askForAlerts) chart.unsubscribeDblClick(onDblClick);
+      chart.timeScale().unsubscribeSizeChange(onSizeChange);
+      gridChart.timeScale().unsubscribeSizeChange(onGridSizeChange);
+      for (const entry of pops.values()) dropPop(entry);
+      pops.clear();
+      alertTags.clear();
       chart.remove();
       gridChart.remove();
-      canvas.remove(); // the hover dot and tag go with it
+      canvas.remove(); // the hover dot and tag, the marks, the pops and the alerts go with it
       series = null;
       gridSeries = null;
+      averages = null;
       bars = [];
     },
   };

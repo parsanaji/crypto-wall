@@ -11,6 +11,8 @@ const TRADE = {
     t: 5001,
     p: '83675.10000000',
     q: '0.00100000',
+    b: 88,
+    a: 50,
     T: 1792000000120,
     m: true,
     M: true,
@@ -27,7 +29,41 @@ test('a trade message becomes a trade with the trade time', () => {
     symbol: 'BTCUSDT',
     price: 83675.1,
     time: 1792000000120,
+    size: 0.001,
+    side: 'sell',
+    taker: '50',
   });
+});
+
+test("a trade's side is the taker's, and the taker is that side's order id", () => {
+  // m: the buyer was the maker, so the seller (order a) took the trade.
+  const sold = parseStreamMessage(JSON.stringify(TRADE));
+  assert.equal(sold.side, 'sell');
+  assert.equal(sold.taker, '50');
+  const bought = parseStreamMessage(JSON.stringify({ ...TRADE, data: { ...TRADE.data, m: false } }));
+  assert.equal(bought.side, 'buy');
+  assert.equal(bought.taker, '88');
+});
+
+test('a trade with a missing or bad size, side or taker is still a trade, with nulls', () => {
+  for (const q of ['abc', '', '0', '-1', null, undefined]) {
+    const trade = parseStreamMessage(JSON.stringify({ ...TRADE, data: { ...TRADE.data, q } }));
+    assert.equal(trade.kind, 'trade', String(q));
+    assert.equal(trade.price, 83675.1);
+    assert.equal(trade.size, null);
+  }
+  for (const m of ['true', null, undefined, 1]) {
+    const trade = parseStreamMessage(JSON.stringify({ ...TRADE, data: { ...TRADE.data, m } }));
+    assert.equal(trade.side, null, String(m));
+    assert.equal(trade.taker, null, String(m));
+  }
+  // Binance has dropped the order ids from some streams: the side stays, the taker is unknown.
+  const { a: _a, b: _b, ...noIds } = TRADE.data;
+  const trade = parseStreamMessage(JSON.stringify({ ...TRADE, data: noIds }));
+  assert.equal(trade.side, 'sell');
+  assert.equal(trade.taker, null);
+  const badIds = parseStreamMessage(JSON.stringify({ ...TRADE, data: { ...TRADE.data, a: -1, b: 'x' } }));
+  assert.equal(badIds.taker, null);
 });
 
 test('anything else on the stream is ignored without throwing', () => {
