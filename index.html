@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Crypto Wall</title>
+  <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="wall" class="wall" data-state="connecting">
+    <p class="boot-note">This page has to be served from localhost. Double-click <code>start.command</code> in the crypto-wall folder.</p>
+  </main>
+  <p id="status" class="status" role="status"></p>
+  <button id="fullscreen" class="control" type="button" aria-label="Fullscreen" aria-pressed="false" title="Fullscreen (F)">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/>
+    </svg>
+  </button>
+  <script src="vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
