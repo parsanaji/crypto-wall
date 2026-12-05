@@ -1,7 +1,7 @@
 // The only file that touches the DOM, apart from chart-view.js inside the chart box: builds one
 // panel per coin and the solo chart area, and repaints prices, the status line, solo mode, the
-// chart's chips and label, and each row's 24h line. Formatting and timing decisions live in
-// format.js and pacing.js.
+// chart's chips and label, and each row's 24h line. The wheel over the chart box becomes zoom steps.
+// Formatting and timing decisions live in format.js and pacing.js, zoom decisions in zoom.js.
 import {
   NARROW_CELL_EM,
   PLACEHOLDER,
@@ -11,8 +11,9 @@ import {
   statusLabel,
   textWidthEm,
 } from './format.js';
-import { INTERVALS } from './intervals.js';
+import { INTERVALS, intervalById } from './intervals.js';
 import { SPARKLINE_BOX } from './sparkline.js';
+import { ZOOM_LEVELS, createWheelStepper, zoomSpanLabel } from './zoom.js';
 
 // Color in over 100 ms plus the 600 ms hold. The 400 ms fade back is the CSS transition.
 const TINT_HOLD_MS = 700;
@@ -124,6 +125,39 @@ function buildEntry(coin, onSelect) {
   };
 }
 
+// A chart chip. As with the panels: a mouse click drops focus, keyboard activation keeps it.
+function chipButton(text, title, onPress) {
+  const button = element('button', 'chip', text);
+  button.type = 'button';
+  button.title = title;
+  button.addEventListener('click', (event) => {
+    onPress();
+    if (event.detail > 0) button.blur();
+  });
+  return button;
+}
+
+function chipGroup(label) {
+  const groupNode = element('div', 'chip-group');
+  groupNode.setAttribute('role', 'group');
+  groupNode.setAttribute('aria-label', label);
+  return groupNode;
+}
+
+// The zoom group: − | the span shown (press it for the whole view) | +. Plain buttons, not
+// toggles, so no aria-pressed; renderChartControls writes the span and disables the ends.
+function buildZoomGroup(onChartControl) {
+  const out = chipButton('−', 'Zoom out (-)', () => onChartControl('zoom', 'out'));
+  out.setAttribute('aria-label', 'Zoom out');
+  const readout = chipButton('', 'Whole view (0)', () => onChartControl('zoom', 'reset'));
+  readout.classList.add('chip-zoom-span');
+  const zoomIn = chipButton('+', 'Zoom in (+)', () => onChartControl('zoom', 'in'));
+  zoomIn.setAttribute('aria-label', 'Zoom in');
+  const groupNode = chipGroup('Zoom');
+  groupNode.append(out, readout, zoomIn);
+  return { groupNode, out, readout, zoomIn };
+}
+
 // The one solo chart area: a header line (label on the left, chips on the right) and the box that
 // chart-view.js draws in. It is a sibling of the panel button, so a click on it never toggles solo.
 function buildChartArea(onChartControl) {
@@ -138,32 +172,37 @@ function buildChartArea(onChartControl) {
   const chips = new Map(); // `${kind}:${value}` -> button
   const chipRow = element('div', 'chart-chips');
   for (const group of CHIP_GROUPS) {
-    const groupNode = element('div', 'chip-group');
-    groupNode.setAttribute('role', 'group');
-    groupNode.setAttribute('aria-label', group.label);
+    const groupNode = chipGroup(group.label);
     for (const chip of group.chips) {
-      const button = element('button', 'chip', chip.text);
-      button.type = 'button';
-      button.title = chip.title;
+      const button = chipButton(chip.text, chip.title, () => onChartControl(group.kind, chip.value));
       button.dataset.kind = group.kind;
       button.dataset.value = chip.value;
       button.setAttribute('aria-pressed', 'false');
-      // As with the panels: a mouse click drops focus, keyboard activation keeps it.
-      button.addEventListener('click', (event) => {
-        onChartControl(group.kind, chip.value);
-        if (event.detail > 0) button.blur();
-      });
       chips.set(`${group.kind}:${chip.value}`, button);
       groupNode.append(button);
     }
     chipRow.append(groupNode);
   }
+  const zoom = buildZoomGroup(onChartControl);
+  chipRow.append(zoom.groupNode);
 
   const bar = element('div', 'chart-bar');
   bar.append(label, chipRow);
   const box = element('div', 'chart-box');
+  // The wheel over the chart zooms it. Not passive, so the page never scrolls instead; the stepper
+  // turns a trackpad's stream of small deltas into one step per swipe-length, not one per event.
+  const wheel = createWheelStepper();
+  box.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault();
+      const step = wheel.push(event.deltaY, event.deltaMode);
+      if (step !== null) onChartControl('zoom', step);
+    },
+    { passive: false },
+  );
   area.append(bar, box);
-  return { area, labelText, note, chips, box };
+  return { area, labelText, note, chips, zoom, box };
 }
 
 export function createView({ wall, status, coins, onSelect, onChartControl = () => {} }) {
@@ -268,13 +307,26 @@ export function createView({ wall, status, coins, onSelect, onChartControl = () 
       return chart.box;
     },
 
-    // Which chips are pressed. The Binance chip is disabled for a coin without a Binance pair.
-    renderChartControls({ mode, interval, source, binanceEnabled }) {
+    // Which chips are pressed. The Binance chip is disabled for a coin without a Binance pair. The
+    // zoom readout shows the time the shown bars cover, so it follows the size as well as the level.
+    renderChartControls({ mode, interval, source, binanceEnabled, zoom = 0 }) {
       const current = { mode, interval, source };
       for (const button of chart.chips.values()) {
         button.setAttribute('aria-pressed', String(current[button.dataset.kind] === button.dataset.value));
       }
       chart.chips.get('source:binance').disabled = !binanceEnabled;
+
+      const size = intervalById(interval);
+      const span = size === null ? '' : zoomSpanLabel(size, zoom);
+      const { out, readout, zoomIn } = chart.zoom;
+      readout.textContent = span;
+      readout.setAttribute(
+        'aria-label',
+        zoom === 0 ? `Showing the whole view, the last ${span}` : `Showing the last ${span}. Show the whole view`,
+      );
+      out.disabled = zoom === 0;
+      readout.disabled = zoom === 0;
+      zoomIn.disabled = zoom === ZOOM_LEVELS.length - 1;
     },
 
     // `BTC-USD · Coinbase` plus a note: '', 'Loading history' or 'History unavailable, retrying'.

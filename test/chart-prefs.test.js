@@ -20,18 +20,21 @@ const refusing = {
   },
 };
 
-test('the first visit gets Line, 1s, Coinbase', () => {
+test('the first visit gets Line, 1s, Coinbase, the whole view', () => {
   assert.equal(CHART_PREFS_KEY, 'crypto-wall.chart');
-  assert.deepEqual(DEFAULT_PREFS, { mode: 'line', interval: '1s', source: 'coinbase' });
+  assert.deepEqual(DEFAULT_PREFS, { mode: 'line', interval: '1s', source: 'coinbase', zoom: 0 });
   assert.deepEqual(readPrefs(memoryStorage()), DEFAULT_PREFS);
   assert.deepEqual(readPrefs(null), DEFAULT_PREFS);
 });
 
 test('a saved choice comes back', () => {
   const storage = memoryStorage();
-  assert.equal(writePrefs(storage, { mode: 'candles', interval: '15m', source: 'binance' }), true);
-  assert.equal(storage.data.get(CHART_PREFS_KEY), '{"mode":"candles","interval":"15m","source":"binance"}');
-  assert.deepEqual(readPrefs(storage), { mode: 'candles', interval: '15m', source: 'binance' });
+  assert.equal(writePrefs(storage, { mode: 'candles', interval: '15m', source: 'binance', zoom: 3 }), true);
+  assert.equal(
+    storage.data.get(CHART_PREFS_KEY),
+    '{"mode":"candles","interval":"15m","source":"binance","zoom":3}',
+  );
+  assert.deepEqual(readPrefs(storage), { mode: 'candles', interval: '15m', source: 'binance', zoom: 3 });
 });
 
 test('unreadable storage falls back to the default', () => {
@@ -47,13 +50,29 @@ test('each unknown value falls back on its own', () => {
     mode: 'line',
     interval: '5m',
     source: 'coinbase',
+    zoom: 0,
   });
-  const badSize = JSON.stringify({ mode: 'candles', interval: '2m' });
+  const badSize = JSON.stringify({ mode: 'candles', interval: '2m', zoom: 4 });
   assert.deepEqual(readPrefs(memoryStorage({ [CHART_PREFS_KEY]: badSize })), {
     mode: 'candles',
     interval: '1s',
     source: 'coinbase',
+    zoom: 4,
   });
+});
+
+test('a bad zoom falls back to the whole view on its own', () => {
+  for (const zoom of ['2', 'in', 1.5, -1, 5, null, true]) {
+    const saved = JSON.stringify({ mode: 'candles', interval: '1m', source: 'binance', zoom });
+    assert.deepEqual(
+      readPrefs(memoryStorage({ [CHART_PREFS_KEY]: saved })),
+      { mode: 'candles', interval: '1m', source: 'binance', zoom: 0 },
+      String(zoom),
+    );
+  }
+  // A choice saved before zoom existed reads as the whole view.
+  const old = JSON.stringify({ mode: 'candles', interval: '1h', source: 'coinbase' });
+  assert.equal(readPrefs(memoryStorage({ [CHART_PREFS_KEY]: old })).zoom, 0);
 });
 
 test('a storage that refuses to save is not an error', () => {
@@ -63,6 +82,9 @@ test('a storage that refuses to save is not an error', () => {
 
 test('only known values are ever saved', () => {
   const storage = memoryStorage();
-  writePrefs(storage, { mode: 'candles', interval: 'forever', source: 'binance', extra: true });
-  assert.equal(storage.data.get(CHART_PREFS_KEY), '{"mode":"candles","interval":"1s","source":"binance"}');
+  writePrefs(storage, { mode: 'candles', interval: 'forever', source: 'binance', zoom: 'in', extra: true });
+  assert.equal(
+    storage.data.get(CHART_PREFS_KEY),
+    '{"mode":"candles","interval":"1s","source":"binance","zoom":0}',
+  );
 });

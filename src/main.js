@@ -12,6 +12,7 @@ import { intervalByKey } from './intervals.js';
 import { createRepaintGate, createTintLimiter } from './pacing.js';
 import { createSparklineView } from './sparkline.js';
 import { createView } from './view.js';
+import { stepZoom } from './zoom.js';
 
 const SOLO_KEY = 'crypto-wall.solo';
 
@@ -96,8 +97,8 @@ const canUseBinance = (coin) => typeof coin.binance === 'string';
 
 function renderChartControls() {
   if (chart === null) return;
-  const { mode, interval, source } = chart.controller.snapshot();
-  view.renderChartControls({ mode, interval, source, binanceEnabled: canUseBinance(chart.coin) });
+  const { mode, interval, source, zoom } = chart.controller.snapshot();
+  view.renderChartControls({ mode, interval, source, zoom, binanceEnabled: canUseBinance(chart.coin) });
 }
 
 // The solo coin's chart: made when a coin goes solo, destroyed when it leaves solo (which also
@@ -130,9 +131,25 @@ function showChart(id) {
   renderChartControls();
 }
 
+// A zoom chip, key or wheel step: 'in', 'out' or 'reset'. The saved choice holds the level, and a
+// step past either end changes and saves nothing.
+function changeZoom(value) {
+  const current = chart.controller.snapshot().zoom;
+  const next = value === 'reset' ? 0 : stepZoom(current, value);
+  if (next === current) return;
+  chart.controller.setZoom(next);
+  chartPrefs = { ...chartPrefs, zoom: next };
+  writePrefs(storage, chartPrefs);
+  renderChartControls();
+}
+
 // A chip click or a chart key: change the chart, save the choice for every coin, repaint the chips.
 function changeChart(kind, value) {
   if (chart === null) return;
+  if (kind === 'zoom') {
+    changeZoom(value);
+    return;
+  }
   if (kind === 'source' && value === 'binance' && !canUseBinance(chart.coin)) return;
   if (kind === 'mode') chart.controller.setMode(value);
   else if (kind === 'interval') chart.controller.setInterval(value);
@@ -253,7 +270,8 @@ document.addEventListener('fullscreenchange', () => {
   fullscreenButton.setAttribute('aria-pressed', String(document.fullscreenElement !== null));
 });
 
-// Keys. Chart keys work only while a coin is solo: C line or candles, 1–6 the size, B the source.
+// Keys. Chart keys work only while a coin is solo: C line or candles, 1–6 the size, B the source,
+// + and - zoom (= and _ too, so Shift does not matter), 0 the whole view.
 document.addEventListener('keydown', (event) => {
   if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key === 'Escape' && solo !== null) setSolo(null);
@@ -266,6 +284,9 @@ document.addEventListener('keydown', (event) => {
   }
   const interval = intervalByKey(event.key);
   if (interval !== null) changeChart('interval', interval.id);
+  if (event.key === '+' || event.key === '=') changeChart('zoom', 'in');
+  if (event.key === '-' || event.key === '_') changeChart('zoom', 'out');
+  if (event.key === '0') changeChart('zoom', 'reset');
 });
 
 // Idle cursor: hide the cursor and the button after 3 s without real pointer movement.

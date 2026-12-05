@@ -338,7 +338,89 @@ test('snapshot reports what the debug handle shows', () => {
     last: null,
     lateTrades: 0,
     binanceOpen: false,
+    zoom: 0,
+    shown: 600,
   });
+});
+
+// Zoom: the newest part of the shown bars, from the bars the series already holds.
+const history = (count, intervalSec = 1) =>
+  Array.from({ length: count }, (_, index) => flat(S0 - (count - index) * intervalSec, 100 + index));
+const lastDrawn = (context) => context.view.named('setBars').at(-1)[1];
+
+test('the chart starts at the saved zoom and draws only the newest bars it covers', async () => {
+  const context = setup({ prefs: { ...LINE_1S, zoom: 3 } });
+  const bars = history(700);
+  await loaded(context, bars);
+  assert.equal(lastDrawn(context).length, 120); // 600 × 0.2
+  assert.deepEqual(lastDrawn(context), bars.slice(-120));
+  assert.equal(context.controller.snapshot().zoom, 3);
+  assert.equal(context.controller.snapshot().shown, 120);
+});
+
+test('without a saved zoom, or with a bad one, every shown bar is drawn', async () => {
+  for (const prefs of [LINE_1S, { ...LINE_1S, zoom: 'in' }, { ...LINE_1S, zoom: 7 }]) {
+    const context = setup({ prefs });
+    await loaded(context, history(700));
+    assert.equal(lastDrawn(context).length, 600);
+    assert.equal(context.controller.snapshot().zoom, 0);
+  }
+});
+
+test('setZoom redraws once with fewer bars and never loads history', async () => {
+  const context = setup();
+  const bars = history(700);
+  await loaded(context, bars);
+  const before = context.view.calls.length;
+  context.controller.setZoom(4);
+  context.runFrames();
+  assert.deepEqual(context.view.calls.slice(before), [['setBars', bars.slice(-60)]]);
+  assert.equal(context.loads.length, 1);
+  // The series keeps every bar it held; only the drawing is cut.
+  const { barCount, zoom, shown } = context.controller.snapshot();
+  assert.deepEqual({ barCount, zoom, shown }, { barCount: 700, zoom: 4, shown: 60 });
+});
+
+test('setZoom to the level already shown, or after destroy, does nothing', async () => {
+  const context = setup({ prefs: { ...LINE_1S, zoom: 2 } });
+  await loaded(context, history(10));
+  const before = context.view.calls.length;
+  context.controller.setZoom(2);
+  assert.equal(context.frames.size, 0);
+  context.runFrames();
+  assert.equal(context.view.calls.length, before);
+  context.controller.destroy();
+  const afterDestroy = context.view.calls.length;
+  context.controller.setZoom(4);
+  context.runFrames();
+  assert.equal(context.frames.size, 0);
+  assert.equal(context.view.calls.length, afterDestroy);
+  assert.equal(context.loads.length, 1);
+});
+
+test('the zoom level stays through a size change and a source change', async () => {
+  const context = setup({ prefs: { ...LINE_1S, zoom: 1 } });
+  context.controller.setInterval('1m');
+  context.loads[1].resolve(history(400, 60));
+  await settle();
+  context.runFrames();
+  assert.equal(lastDrawn(context).length, 180); // 300 × 0.6
+  assert.equal(context.controller.snapshot().shown, 180);
+  context.controller.setSource('binance');
+  context.loads[2].resolve(history(400, 60));
+  await settle();
+  context.runFrames();
+  assert.equal(lastDrawn(context).length, 180);
+  assert.equal(context.controller.snapshot().zoom, 1);
+});
+
+test('zooming out again draws the older bars the series kept', async () => {
+  const context = setup({ prefs: { ...LINE_1S, zoom: 4 } });
+  const bars = history(700);
+  await loaded(context, bars);
+  context.controller.setZoom(0);
+  context.runFrames();
+  assert.deepEqual(lastDrawn(context), bars.slice(-600));
 });
 
 test('live trades still fold when this clock runs ahead of the exchange', async () => {

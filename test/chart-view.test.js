@@ -181,6 +181,14 @@ test('the chart gets a div of its own and a transparent, fixed look', () => {
   assert.equal(chart.series.length, 0); // nothing is drawn before setMode
 });
 
+test('the price fills most of the pane height, the same on both charts', () => {
+  const { lib } = setup();
+  const [shownChart, grid] = lib.charts;
+  // Less than the library's 20% above and 10% below, so a zoomed-in move stands taller.
+  assert.deepEqual(shownChart.options.rightPriceScale.scaleMargins, { top: 0.1, bottom: 0.08 });
+  assert.deepEqual(grid.options.rightPriceScale.scaleMargins, shownChart.options.rightPriceScale.scaleMargins);
+});
+
 test('clock times on the time axis are local; dates are left to the library', () => {
   const { chart } = setup();
   const label = chart.options.timeScale.tickMarkFormatter;

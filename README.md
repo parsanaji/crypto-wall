@@ -2,7 +2,7 @@
 
 **Live:** https://crypto-wall.parsanaji9.workers.dev
 
-Live BTC and SOL prices, big enough to read across a room. Made to be left fullscreen on a monitor.
+Live BTC, SOL and ZEC prices, big enough to read across a room. Made to be left fullscreen on a monitor.
 Click a coin to show it alone, with a live line or candlestick chart.
 
 Prices come from the public Coinbase Exchange WebSocket (no account or API key). Every trade
@@ -28,6 +28,8 @@ Opening `index.html` directly does not work: browsers do not load JavaScript mod
 | `C` (one coin shown) | Chart: line or candles |
 | `1` to `6` (one coin shown) | Chart size: 1s, 1m, 5m, 15m, 1h, 1d |
 | `B` (one coin shown) | Chart source: Coinbase USD or Binance USDT |
+| `+` / `-`, or the mouse wheel over the chart (one coin shown) | Zoom the chart in or out: fewer, wider bars |
+| `0` (one coin shown) | Zoom back out to the whole view |
 | The chips above the chart | The same choices with the mouse |
 
 The cursor, the button and the chart chips hide after 3 seconds without mouse movement. The solo
@@ -63,8 +65,11 @@ the screen awake.
   not be loaded: live bars keep drawing, and it retries after 1, 2, 4, 8, then every 15 seconds.
 - When the feed drops, the chart dims with the price. Once the feed is back, the missed stretch is
   loaded again from history.
-- 1s shows the last 10 minutes; the other sizes show the last 300 bars. Clock times on the axis are
-  local; dates mark UTC days, when the exchanges' daily candles start.
+- 1s shows the last 10 minutes; the other sizes show the last 300 bars. Zoom shows only the newest
+  100%, 60%, 40%, 20% and 10% of the bars, so candles get wider and a move stands taller: on 1m
+  that is 5h, then 3h, 2h, 1h and 30m. The readout between the zoom chips shows the time in view;
+  pressing it goes back to the whole view. The saved chart choice includes the zoom. Clock times on
+  the axis are local; dates mark UTC days, when the exchanges' daily candles start.
 
 ## Add a coin
 
@@ -83,7 +88,8 @@ The layout is designed for up to four coins.
 - Tests: `npm test` (Node 22 or newer). They use fake sockets and fake time and never touch the network.
 - Debug handle in the browser console: `cryptoWall.state`, `cryptoWall.prices`,
   `cryptoWall.socket.close()` to simulate a dropped connection, `cryptoWall.chart` (the solo
-  chart: mode, size, source, label, bar count, last bar, late trades; `null` with all coins shown),
+  chart: mode, size, source, label, bar count, last bar, late trades, `zoom` (the level, 0 to 4)
+  and `shown` (the bars drawn at that level); `null` with all coins shown),
   `cryptoWall.binanceSocket` (the chart's Binance socket while it is connecting or open, else
   `null`; `cryptoWall.binanceSocket.close()` simulates a Binance drop), and `cryptoWall.rowLines`
   (each row line's chart state).
@@ -102,6 +108,7 @@ The layout is designed for up to four coins.
 | `src/bars.js` | Folds trades into bars |
 | `src/history.js` | Loads a chart's past bars |
 | `src/chart-prefs.js` | The saved chart choice |
+| `src/zoom.js` | The chart's zoom levels and the wheel steps |
 | `src/chart-controller.js` | One chart: history, live bars, redraws, refill, dimming, the Binance socket |
 | `src/chart-view.js` | The only file that uses Lightweight Charts |
 | `src/sparkline.js` | The rows' 24-hour line |

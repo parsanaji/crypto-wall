@@ -1,10 +1,12 @@
 // One chart. It owns the shown series: loads history, folds live trades, redraws at most once per
-// animation frame, refills after a reconnect, dims while its source is down, and keeps the Binance
-// socket open only while Binance is shown. No DOM and no network of its own: the renderer, the
-// history loader, the Binance opener, frames, timers and the clock are injected.
+// animation frame (only the newest bars its zoom level covers), refills after a reconnect, dims
+// while its source is down, and keeps the Binance socket open only while Binance is shown. No DOM
+// and no network of its own: the renderer, the history loader, the Binance opener, frames, timers
+// and the clock are injected.
 import { backoffDelay } from './backoff.js';
 import { createSeries } from './bars.js';
 import { INTERVALS, intervalById } from './intervals.js';
+import { normalizeZoom, zoomBars } from './zoom.js';
 
 export const HISTORY_TIMEOUT_MS = 10000;
 export const ADVANCE_EVERY_MS = 1000;
@@ -36,6 +38,8 @@ export function createChartController({
   let mode = prefs.mode;
   let interval = intervalById(prefs.interval) ?? INTERVALS[0];
   let source = pickSource(prefs.source);
+  // The row lines pass prefs with no zoom: that is level 0, every shown bar.
+  let zoom = normalizeZoom(prefs.zoom);
   let coinbaseState = feedState;
   let binance = null; // { feed } while the Binance socket is open; its identity screens late events
   let binanceState = null;
@@ -76,7 +80,8 @@ export function createChartController({
   function draw() {
     frame = null;
     if (needsFull) {
-      view.setBars(series.bars().slice(-interval.shown));
+      // Zoom draws only the newest part; the series still holds every shown bar and more.
+      view.setBars(series.bars().slice(-zoomBars(interval, zoom)));
     } else if (needsLast) {
       const last = series.last();
       if (last !== null) view.updateLast(last);
@@ -272,6 +277,14 @@ export function createChartController({
       startSeries();
     },
 
+    // A zoom level from zoom.js. It only redraws: the series already holds the bars to show.
+    setZoom(level) {
+      const next = normalizeZoom(level);
+      if (destroyed || next === zoom) return;
+      zoom = next;
+      redrawAll();
+    },
+
     setTrend(direction) {
       if (destroyed || direction === trend) return;
       trend = direction;
@@ -295,6 +308,8 @@ export function createChartController({
         last: series.last(),
         lateTrades,
         binanceOpen: binance !== null,
+        zoom,
+        shown: zoomBars(interval, zoom),
       };
     },
 

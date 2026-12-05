@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { COINS, MAX_COINS } from '../src/config.js';
 
-test('lists BTC then SOL', () => {
-  assert.deepEqual(COINS.map((coin) => coin.id), ['BTC-USD', 'SOL-USD']);
+test('lists BTC, SOL, then ZEC', () => {
+  assert.deepEqual(COINS.map((coin) => coin.id), ['BTC-USD', 'SOL-USD', 'ZEC-USD']);
 });
 
 test('every coin has the four fields the view needs', () => {
@@ -23,7 +23,7 @@ test('coin ids are unique and fit the v1 layout', () => {
 test('each coin names its Binance USDT pair', () => {
   assert.deepEqual(
     COINS.map((coin) => coin.binance),
-    ['BTCUSDT', 'SOLUSDT'],
+    ['BTCUSDT', 'SOLUSDT', 'ZECUSDT'],
   );
   for (const coin of COINS) {
     if (coin.binance !== undefined) assert.match(coin.binance, /^[A-Z0-9]+USDT$/);

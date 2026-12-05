@@ -3,6 +3,7 @@
 export const COINS = [
   { id: 'BTC-USD', symbol: 'BTC', name: 'Bitcoin', accent: '#F7931A', binance: 'BTCUSDT' },
   { id: 'SOL-USD', symbol: 'SOL', name: 'Solana', accent: '#14F195', binance: 'SOLUSDT' },
+  { id: 'ZEC-USD', symbol: 'ZEC', name: 'Zcash', accent: '#F4B728', binance: 'ZECUSDT' },
 ];
 
 // The v1 layout is designed for at most this many rows on screen.

@@ -44,7 +44,10 @@ function chartOptions(lib, { textColor, gridColor, attributionLogo }) {
       attributionLogo,
     },
     grid: { vertLines: { color: gridColor }, horzLines: { color: gridColor } },
-    rightPriceScale: { borderVisible: false },
+    // The library leaves 20% of the pane empty above the series and 10% below. Less of it lets the
+    // price use the height, which a zoomed-in chart needs most. Both charts must share these, or the
+    // grid lines drift off the axis labels.
+    rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.1, bottom: 0.08 } },
     timeScale: { timeVisible: true, secondsVisible: true, borderVisible: false, tickMarkFormatter: tickMarkLabel },
     // A wall chart: no crosshair, which would stay wherever the hidden cursor last rested.
     crosshair: { mode: lib.CrosshairMode.Hidden },

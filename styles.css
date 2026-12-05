@@ -673,6 +673,14 @@ body.is-idle .control:not(:focus-visible) {
   outline-offset: 2px;
 }
 
+/* The zoom group's readout (5h, 30m, 12.5d): a steady width, so the group does not jitter as the
+   text changes. */
+.chip-zoom-span {
+  min-width: 3.6em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 .chart-box {
   position: relative;
   min-height: 0;
