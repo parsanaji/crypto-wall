@@ -1449,13 +1449,24 @@ body.is-idle .chart * {
   cursor: none !important;
 }
 
-/* ---- High/low marks (feature pack 10). chart-view.js places each tag's top left corner at
-   --mark-x, --mark-y (px in the plot; it keeps the tag inside the plot and off the price axis),
-   points the caret at --mark-caret, and sets is-below when the tag hangs under its point. Quiet:
-   dim text on a faint glass chip, after the library's element so the hover mask never dims it, and
-   before the hover readout, which paints over it. ---- */
+/* ---- High/low marks (feature pack 10; slice 10b). chart-view.js places each tag's top left corner
+   at --mark-x, --mark-y (px in the plot; it keeps the tag inside the plot and off the price axis),
+   points the caret at --mark-caret, and sets is-below when the tag hangs under its point. A settled
+   whale bead where the tag would go makes it step further out from its point by --mark-push (down
+   for the low, up for the high; marks.js placeTag), eased so the step is one smooth move; past 10 px
+   from its point (is-led) a hairline joins the caret to the point. Quiet: dim text on a faint glass
+   chip, after the library's element so the hover mask never dims it. It paints above the whale
+   bubbles (z-index), so no bubble ever hides its digits, and under the card, the hover readout and
+   a hovered bubble. ---- */
+@property --mark-push {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+
 .chart-mark {
   position: absolute;
+  z-index: 1;
   top: 0;
   left: 0;
   padding: 0.2em 0.45em;
@@ -1470,7 +1481,12 @@ body.is-idle .chart * {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
-  translate: var(--mark-x, 0) var(--mark-y, 0);
+  translate: var(--mark-x, 0) calc(var(--mark-y, 0px) - var(--mark-push));
+  transition: --mark-push 160ms var(--ease-enter-soft);
+}
+
+.chart-mark.is-below {
+  translate: var(--mark-x, 0) calc(var(--mark-y, 0px) + var(--mark-push));
 }
 
 .chart-mark[hidden] {
@@ -1494,6 +1510,30 @@ body.is-idle .chart * {
   bottom: 100%;
   border-width: 0 4px 5px;
   border-color: transparent transparent rgba(255, 255, 255, 0.22);
+}
+
+/* The hairline from the caret to the point, for a tag stepped far out past beads: the gap it had
+   (--mark-lead) plus the step, so it grows and shrinks with the eased step. */
+.chart-mark::before {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: var(--mark-caret, 50%);
+  width: 1px;
+  height: calc(var(--mark-lead, 0px) + var(--mark-push));
+  background: rgba(255, 255, 255, 0.22);
+  opacity: 0;
+  translate: -50% 0;
+  transition: opacity 160ms var(--ease-enter-soft);
+}
+
+.chart-mark.is-below::before {
+  top: auto;
+  bottom: 100%;
+}
+
+.chart-mark.is-led::before {
+  opacity: 1;
 }
 
 /* ---- Whale pops on the chart (feature pack 6; slice 9b). chart-view.js keeps one .chart-pop per
@@ -1528,11 +1568,12 @@ body.is-idle .chart * {
   visibility: hidden;
 }
 
-/* Stacking while a bubble is hovered: the other bubbles, then the card, then the chart's own hover
-   dot and price tag (last in the canvas before; the z-index keeps them above the card), then the
-   hovered bubble itself. A bubble sits on the price it traded at, so the dot riding the line under
-   the pointer would otherwise cover a small bead whole; above it, the bead shows its lift and the dot
-   shows through the glass. */
+/* Stacking: the bubbles, then the high/low tags and the alert lines (z-index 1, so no bubble hides
+   their prices; among themselves in page order, as before), then the card, then the chart's own
+   hover dot and price tag (last in the canvas before; the z-index keeps them above the card), then
+   the hovered bubble itself. A bubble sits on the price it traded at, so the dot riding the line
+   under the pointer would otherwise cover a small bead whole; above it, the bead shows its lift and
+   the dot shows through the glass. */
 .chart-pop-card {
   z-index: 3;
 }
@@ -1576,8 +1617,8 @@ body.is-idle .chart * {
     ),
     radial-gradient(
       circle at 40% 34%,
-      color-mix(in srgb, var(--pop-color) 6%, transparent) 0%,
-      color-mix(in srgb, var(--pop-color) 22%, transparent) 50%,
+      color-mix(in srgb, var(--pop-color) 3%, transparent) 0%,
+      color-mix(in srgb, var(--pop-color) 15%, transparent) 50%,
       color-mix(in srgb, var(--pop-color) 58%, transparent) 82%,
       color-mix(in srgb, var(--pop-color) 80%, #000 20%) 100%
     );
@@ -1641,22 +1682,28 @@ body.is-idle .chart * {
   animation: pop-label-in var(--dur-small) var(--ease-enter-soft) 160ms backwards;
 }
 
-/* Settled: the smaller bead (8 px at the minimum, 14 px at ten times it), a little more colour so
-   it still reads as a bead at that size. */
+/* Settled: the smaller bead (8 px at the minimum, 14 px at ten times it) is a glass lens, clear in
+   the middle (slice 10b): it sits on the wick's tip (a sell sweeps down to the candle's low, a buy
+   up to its high), so the tip, the candle's edge or the line under its centre must show through.
+   Its colour and depth live in the rim, the light gathered low inside it, the highlight and the
+   glow, which carry it as a green or red bead at 8 px as well; two beads that overlap read as two
+   rings. */
 .chart-pop.is-settled .chart-pop-circle {
   --d: var(--pop-dot, 8px);
-  --pop-glow: color-mix(in srgb, var(--pop-color) 22%, transparent);
+  --pop-glow: color-mix(in srgb, var(--pop-color) 34%, transparent);
   background:
     radial-gradient(
-      ellipse 62% 40% at 55% 84%,
-      color-mix(in srgb, var(--pop-color) 60%, rgba(255, 255, 255, 0.3)) 0%,
+      ellipse 54% 24% at 50% 85%,
+      color-mix(in srgb, var(--pop-color) 58%, rgba(255, 255, 255, 0.45)) 0%,
       transparent 100%
     ),
     radial-gradient(
-      circle at 40% 34%,
-      color-mix(in srgb, var(--pop-color) 22%, transparent) 0%,
-      color-mix(in srgb, var(--pop-color) 45%, transparent) 55%,
-      color-mix(in srgb, var(--pop-color) 85%, #000 15%) 100%
+      circle closest-side,
+      color-mix(in srgb, var(--pop-color) 10%, transparent) 0%,
+      color-mix(in srgb, var(--pop-color) 10%, transparent) 30%,
+      color-mix(in srgb, var(--pop-color) 34%, transparent) 55%,
+      color-mix(in srgb, var(--pop-color) 70%, transparent) 78%,
+      color-mix(in srgb, var(--pop-color) 90%, #000 10%) 100%
     );
 }
 
@@ -1858,6 +1905,7 @@ body.is-idle .chart-pop-card.is-shown .chart-pop-card-body {
 
 .chart-alert {
   position: absolute;
+  z-index: 1; /* above the whale bubbles, like the high/low tags */
   top: 0;
   left: 0;
   width: 0;
@@ -3072,6 +3120,12 @@ body:has(> .holdings-total:not([hidden])) .compare-box {
   .chart-pop-card-body,
   .chart-pop-card.is-shown .chart-pop-card-body {
     translate: none;
+  }
+
+  /* A high/low tag stepping clear of a bead jumps to its place, and its hairline just appears. */
+  .chart-mark,
+  .chart-mark::before {
+    transition: none;
   }
 
   /* Alert banners: no slide, they just appear. A new stats line and a new alert on the chart just

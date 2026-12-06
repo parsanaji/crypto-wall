@@ -437,3 +437,14 @@ test('the head line holds the title box (symbol and name), the whale slot and th
     ],
   );
 });
+
+test("a whale pop's chip says the side, the dollars and the exchange", () => {
+  const { wall, view } = setup();
+  const chip = findAll(wall, 'whale-chip')[0];
+  view.renderWhale('BTC-USD', { key: 'a', side: 'buy', usd: 1200000, venue: 'bybit', market: 'perp', fresh: true });
+  assert.equal(chip.textContent, 'Buy $1.2M · Bybit');
+  assert.equal(chip.dataset.side, 'buy');
+  view.renderWhale('BTC-USD', { key: 'b', side: 'sell', usd: 250000, fresh: true }); // no venue: Coinbase
+  assert.equal(chip.textContent, 'Sell $250K · Coinbase');
+  view.renderWhale('BTC-USD', null);
+});

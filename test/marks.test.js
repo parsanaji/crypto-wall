@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CARET_INSET, MARK_GAP, highLowMarks, placeTag } from '../src/marks.js';
+import { BEAD_CLEARANCE, CARET_INSET, MARK_GAP, MARK_LEAD_PX, highLowMarks, placeTag } from '../src/marks.js';
 
 const bar = (time, open, high, low, close) => ({ time, open, high, low, close });
 
@@ -54,12 +54,16 @@ test('a tag sits centred over its point, above or below it as asked', () => {
     top: 200 - MARK_GAP - 20,
     side: 'above',
     caret: 30,
+    push: 0,
+    lead: MARK_GAP,
   });
   assert.deepEqual(placeTag({ ...PANE, x: 400, y: 200, side: 'below' }), {
     left: 370,
     top: 200 + MARK_GAP,
     side: 'below',
     caret: 30,
+    push: 0,
+    lead: MARK_GAP,
   });
 });
 
@@ -98,4 +102,80 @@ test('no place without real numbers or for a point outside the pane', () => {
   assert.equal(placeTag({ ...PANE, x: 1001, y: 200, side: 'above' }), null);
   assert.equal(placeTag({ ...PANE, x: 400, y: -1, side: 'above' }), null);
   assert.equal(placeTag({ ...PANE, x: 400, y: 501, side: 'above' }), null);
+});
+
+// Settled whale beads (slice 10b): a bead sits on the price its order swept to, so a sell on the
+// low's wick tip lies where the low's tag would go. The tag steps further out from its point, just
+// past the beads, with its caret still at the point's x; `push` is how far it moved, `lead` the gap
+// left between the point and the tag.
+const POINT = { ...PANE, x: 400, y: 200 };
+
+test('a settled bead on the low steps its tag down just past the bead, the caret still at the bar', () => {
+  const at = placeTag({ ...POINT, side: 'below', beads: [{ x: 400, y: 200, radius: 7 }] });
+  const top = 200 + 7 + BEAD_CLEARANCE;
+  assert.deepEqual(at, { left: 370, top, side: 'below', caret: 30, push: top - (200 + MARK_GAP), lead: top - 200 });
+});
+
+test('a settled bead on the high steps its tag up just past the bead', () => {
+  const at = placeTag({ ...POINT, side: 'above', beads: [{ x: 400, y: 200, radius: 7 }] });
+  const top = 200 - 7 - BEAD_CLEARANCE - 20;
+  assert.deepEqual(at, { left: 370, top, side: 'above', caret: 30, push: 200 - MARK_GAP - 20 - top, lead: 200 - (top + 20) });
+});
+
+test('any bead inside the tag\'s place pushes it, also one at a neighbouring bar', () => {
+  // The tag would take x 370 to 430 and y 206 to 226.
+  const at = placeTag({ ...POINT, side: 'below', beads: [{ x: 380, y: 214, radius: 4 }] });
+  assert.equal(at.top, 214 + 4 + BEAD_CLEARANCE);
+  assert.equal(at.caret, 30);
+  assert.equal(at.left, 370);
+});
+
+test('beads that only come near the tag leave it where it was', () => {
+  const plain = placeTag({ ...POINT, side: 'below' });
+  for (const bead of [
+    { x: 400, y: 200, radius: 4 }, // an 8 px bead on the point: it ends 2 px above the tag
+    { x: 400, y: 200, radius: 6 }, // its edge just touches the tag's top
+    { x: 300, y: 214, radius: 7 }, // left of the tag
+    { x: 400, y: 240, radius: 7 }, // under it
+  ]) {
+    assert.deepEqual(placeTag({ ...POINT, side: 'below', beads: [bead] }), plain, JSON.stringify(bead));
+  }
+});
+
+test('stacked beads: the tag steps past each in turn, whatever their order', () => {
+  const beads = [{ x: 400, y: 200, radius: 7 }, { x: 400, y: 212, radius: 7 }];
+  const at = placeTag({ ...POINT, side: 'below', beads });
+  assert.equal(at.top, 212 + 7 + BEAD_CLEARANCE);
+  assert.equal(at.lead, 212 + 7 + BEAD_CLEARANCE - 200);
+  assert.ok(at.lead > MARK_LEAD_PX); // far enough from its point for the hairline
+  assert.deepEqual(placeTag({ ...POINT, side: 'below', beads: [...beads].reverse() }), at);
+});
+
+test('no room past the beads on its side: the tag goes to the other side, clear of them too', () => {
+  // Below, the tag would end at 502 in a 500 px pane; above, it steps up past the same bead.
+  const at = placeTag({ ...POINT, y: 465, side: 'below', beads: [{ x: 400, y: 465, radius: 14 }] });
+  assert.equal(at.side, 'above');
+  assert.equal(at.top, 465 - 14 - BEAD_CLEARANCE - 20);
+  assert.equal(at.push, 465 - MARK_GAP - 20 - at.top);
+  assert.equal(at.lead, 14 + BEAD_CLEARANCE);
+});
+
+test('no room past the beads on either side: it keeps its side, pushed as far as the pane allows', () => {
+  const at = placeTag({ ...POINT, paneHeight: 60, y: 30, side: 'below', beads: [{ x: 400, y: 30, radius: 10 }] });
+  assert.equal(at.side, 'below');
+  assert.equal(at.top, 40); // the pane's bottom
+  assert.equal(at.push, 40 - (30 + MARK_GAP));
+  assert.equal(at.lead, 10);
+});
+
+test('beads that are not beads are passed over', () => {
+  const plain = placeTag({ ...POINT, side: 'below' });
+  const junk = [null, 'bead', { x: Number.NaN, y: 200, radius: 7 }, { x: 400, y: 200, radius: -7 }, { x: 400, y: 200 }];
+  assert.deepEqual(placeTag({ ...POINT, side: 'below', beads: junk }), plain);
+  assert.deepEqual(placeTag({ ...POINT, side: 'below', beads: null }), plain);
+});
+
+test('the hairline starts past 10 px of gap', () => {
+  assert.equal(MARK_LEAD_PX, 10);
+  assert.ok(MARK_GAP <= MARK_LEAD_PX); // a tag that was not pushed never has one
 });

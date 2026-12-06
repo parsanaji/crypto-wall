@@ -14,7 +14,6 @@ import {
   PLACEHOLDER,
   WIDE_CELL_EM,
   diffChars,
-  formatUsdShort,
   isNarrowChar,
   statusLabel,
   textWidthEm,
@@ -22,6 +21,7 @@ import {
 import { INTERVALS, intervalById } from './intervals.js';
 import { SPARKLINE_BOX, trendWindow } from './sparkline.js';
 import { nextStatKey } from './stats.js';
+import { popChip } from './whales.js';
 import { ZOOM_LEVELS, createWheelStepper, zoomSpanLabel } from './zoom.js';
 
 // Color in over 100 ms plus the 600 ms hold. The 400 ms fade back is the CSS transition.
@@ -102,7 +102,7 @@ function buildEntry(coin, onSelect) {
 
   const dot = element('span', 'dot');
   dot.setAttribute('aria-hidden', 'true');
-  // The whale chip (Buy $1.2M) sits right of the name in a slot of no width, so showing it never
+  // The whale chip (Buy $1.2M · Bybit) sits right of the name in a slot of no width, so showing it never
   // moves the name or the live dot. Hidden from screen readers: the panel is a button, and its name
   // must stay the coin's.
   const whaleSlot = element('span', 'whale-slot');
@@ -657,8 +657,8 @@ export function createView({
       }, PULSE_MS);
     },
 
-    // A whale pop (whales.js) on its coin's row: `Buy $1.2M` in green or `Sell $1.2M` in red by the
-    // name, for 6 s. A new pop (fresh) replaces the chip and starts the 6 s again; a later fill of
+    // A whale pop (whales.js) on its coin's row: `Buy $1.2M · Bybit` in green or `Sell $1.2M ·
+    // Coinbase` in red by the name (whales.js popChip), for 6 s. A new pop (fresh) replaces the chip and starts the 6 s again; a later fill of
     // the pop shown only changes the amount; one of a pop no longer shown is ignored. null hides it.
     renderWhale(id, pop) {
       const entry = entries.get(id);
@@ -674,7 +674,7 @@ export function createView({
       if (!pop.fresh && pop.key !== entry.whaleKey) return;
       const side = pop.side === 'sell' ? 'sell' : 'buy';
       chip.dataset.side = side;
-      chip.textContent = `${side === 'sell' ? 'Sell' : 'Buy'} ${formatUsdShort(pop.usd)}`;
+      chip.textContent = popChip(pop);
       if (!pop.fresh) return;
       entry.whaleKey = pop.key;
       clearTimeout(entry.whaleTimer);

@@ -20,6 +20,9 @@ import {
   hoveredPop,
   placePopCard,
   popCard,
+  popChip,
+  popDrawPrice,
+  priceInBar,
   popMeetsBox,
   popDiameter,
   popLabelSide,
@@ -39,8 +42,9 @@ const trade = ({ id = 'BTC-USD', usd, price = 100000, time = 1000, side = 'buy',
 });
 
 test('the design numbers', () => {
-  assert.equal(WHALE_POPS_KEPT, 40);
-  assert.ok(WHALE_TAKERS >= 100 && WHALE_TAKERS <= 500);
+  assert.equal(WHALE_POPS_KEPT, 150);
+  // Six exchanges' trades interleave: enough orders in flight for about a second of all of them.
+  assert.ok(WHALE_TAKERS >= 500 && WHALE_TAKERS <= 2000);
   assert.equal(POP_SETTLE_MS, 8000);
   assert.equal(POP_MIN_PX, 18);
   assert.equal(POP_MAX_PX, 64);
@@ -65,6 +69,8 @@ test('one trade at or over the minimum pops at once; under it, nothing', () => {
     { ...rest, usd: 0, amount: 0, average: 0 },
     {
       coin: 'BTC-USD',
+      venue: 'coinbase',
+      market: 'spot',
       side: 'sell',
       usd: 0,
       price: 50000,
@@ -75,6 +81,10 @@ test('one trade at or over the minimum pops at once; under it, nothing', () => {
       low: 50000,
       high: 50000,
       firstTime: 2000,
+      // Its market's price just before it (the small trade's 100,000), and the chart sources'
+      // prices at that moment (Binance's not known).
+      before: 100000,
+      sources: { coinbase: 100000, binance: null },
       fresh: true,
     },
   );
@@ -211,11 +221,11 @@ test('each coin keeps its own pops, oldest first, updated in place, the newest 4
   btc[0].usd = 1; // a copy: the log is not changed through it
   near(whales.pops('BTC-USD')[0].usd, 150000);
 
-  for (let time = 10; time < 60; time += 1) whales.push(trade({ usd: 100000, time }));
+  for (let time = 10; time < 170; time += 1) whales.push(trade({ usd: 100000, time }));
   const kept = whales.pops('BTC-USD');
-  assert.equal(kept.length, 40);
+  assert.equal(kept.length, 150);
   assert.equal(kept[0].time, 20);
-  assert.equal(kept.at(-1).time, 59);
+  assert.equal(kept.at(-1).time, 169);
   assert.deepEqual(Object.keys(whales.all()).sort(), ['BTC-USD', 'SOL-USD']);
 });
 
@@ -287,7 +297,13 @@ test('a pop belongs to the last bar that starts at or before its time', () => {
   assert.equal(barIndexAtTime(bars, 100000), 0);
   assert.equal(barIndexAtTime(bars, 159999), 0);
   assert.equal(barIndexAtTime(bars, 160000), 1);
-  assert.equal(barIndexAtTime(bars, 999999), 2); // after the newest bar started: the newest bar
+  assert.equal(barIndexAtTime(bars, 999999), 2); // without the bar size: the newest bar
+  // With the bar size (60 s here), a time past the newest bar's end has no bar yet: -1 until the
+  // chart source trades in it (or the series marches on), never an earlier bar.
+  assert.equal(barIndexAtTime(bars, 279999, 60), 2);
+  assert.equal(barIndexAtTime(bars, 280000, 60), -1);
+  assert.equal(barIndexAtTime(bars, 159999, 60), 0);
+  assert.equal(barIndexAtTime(bars, 160000, Number.NaN), 1); // a bar size that is not one is ignored
   assert.equal(barIndexAtTime([], 1000), -1);
   assert.equal(barIndexAtTime(bars, Number.NaN), -1);
 });
@@ -585,4 +601,122 @@ test('a bubble meets a box when its circle (plus a small margin) touches it', ()
   assert.equal(popMeetsBox({ x: 92, y: 32, radius: 10 }, box), true); // 11.3 px
   assert.equal(popMeetsBox({ x: Number.NaN, y: 0, radius: 1 }, box), false);
   assert.equal(popMeetsBox(null, box), false);
+});
+
+// ---- Slice 10c: pops from the big exchanges, and where each is drawn on the chart's own source.
+// A trade from another exchange, as venues.js parses it: `taker` is what ties one order's fills.
+const venueTrade = ({ venue = 'bybit', market = 'spot', ...rest }) => ({ ...trade(rest), venue, market });
+
+test('a pop carries its exchange and market; a trade without them is Coinbase spot', () => {
+  const whales = createWhaleTracker({ minUsd: 100000 });
+  const coinbase = whales.push(trade({ usd: 200000, taker: 'a' }));
+  assert.equal(coinbase.venue, 'coinbase');
+  assert.equal(coinbase.market, 'spot');
+  const bybit = whales.push(venueTrade({ venue: 'bybit', market: 'perp', usd: 200000, taker: '1000' }));
+  assert.equal(bybit.venue, 'bybit');
+  assert.equal(bybit.market, 'perp');
+  assert.deepEqual(whales.pops('BTC-USD').map((pop) => `${pop.venue} ${pop.market}`), ['coinbase spot', 'bybit perp']);
+  // An exchange or market the wall does not know is not counted.
+  assert.equal(whales.push(venueTrade({ venue: 'bitmex', usd: 900000, taker: '1' })), null);
+  assert.equal(whales.push(venueTrade({ market: 'option', usd: 900000, taker: '1' })), null);
+});
+
+test('one order on another exchange is the run of fills with one market, side and order time', () => {
+  const whales = createWhaleTracker({ minUsd: 100000 });
+  assert.equal(whales.push(venueTrade({ usd: 60000, price: 100, time: 7, taker: '7' })), null);
+  const pop = whales.push(venueTrade({ usd: 60000, price: 101, time: 7, taker: '7' }));
+  assert.equal(pop.fresh, true);
+  assert.equal(pop.fills, 2);
+  // The same time on the other side, another market or another exchange is another order.
+  assert.equal(whales.push(venueTrade({ usd: 60000, side: 'sell', time: 7, taker: '7' })), null);
+  assert.equal(whales.push(venueTrade({ usd: 60000, market: 'perp', time: 7, taker: '7' })), null);
+  assert.equal(whales.push(venueTrade({ venue: 'okx', usd: 60000, time: 7, taker: '7' })), null);
+  // Keys stay unique across exchanges, even for the same order id.
+  const okx = whales.push(venueTrade({ venue: 'okx', usd: 60000, time: 7, taker: '7' }));
+  assert.notEqual(okx.key, pop.key);
+  const coinbase = whales.push(trade({ usd: 200000, taker: '7' }));
+  assert.ok(new Set([pop.key, okx.key, coinbase.key]).size === 3);
+});
+
+test("each order notes its market's price just before it and the chart sources' prices then", () => {
+  const whales = createWhaleTracker({ minUsd: 100000 });
+  // Small trades set the last prices: Coinbase 100,000; Binance spot 100,060; Bybit perp 100,020.
+  whales.push(trade({ usd: 10, price: 100000 }));
+  whales.push(venueTrade({ venue: 'binance', usd: 10, price: 100060, taker: '1' }));
+  whales.push(venueTrade({ venue: 'bybit', market: 'perp', usd: 10, price: 100020, taker: '2' }));
+  // A Bybit perpetual buy sweeping from 100,025 to 100,045.
+  whales.push(venueTrade({ venue: 'bybit', market: 'perp', usd: 60000, price: 100025, taker: '3' }));
+  const pop = whales.push(venueTrade({ venue: 'bybit', market: 'perp', usd: 60000, price: 100045, taker: '3' }));
+  assert.equal(pop.before, 100020);
+  assert.deepEqual(pop.sources, { coinbase: 100000, binance: 100060 });
+  assert.equal(pop.price, 100045);
+  // Later trades on the sources do not change what the order noted.
+  whales.push(trade({ usd: 10, price: 99000 }));
+  const grown = whales.push(venueTrade({ venue: 'bybit', market: 'perp', usd: 60000, price: 100050, taker: '3' }));
+  assert.deepEqual(grown.sources, { coinbase: 100000, binance: 100060 });
+  assert.equal(grown.before, 100020);
+  // Prices are per coin.
+  const sol = whales.push(venueTrade({ id: 'SOL-USD', venue: 'okx', usd: 200000, price: 150, taker: '4' }));
+  assert.deepEqual(sol.sources, { coinbase: null, binance: null });
+  assert.equal(sol.before, 150);
+  // A replayed trade sets no price.
+  whales.push({ ...trade({ id: 'SOL-USD', usd: 10, price: 1 }), replay: true });
+  assert.equal(whales.push(venueTrade({ id: 'SOL-USD', venue: 'kraken', usd: 200000, price: 151, taker: '5' })).sources.coinbase, null);
+});
+
+test('the drawn price: exact on its own chart source, shifted by the gap between markets on another', () => {
+  const pop = { venue: 'bybit', market: 'perp', price: 100045, before: 100020, sources: { coinbase: 100000, binance: 100060 } };
+  // Its own move (25 up from its market's price) from each source's price at that moment.
+  assert.equal(popDrawPrice(pop, 'coinbase'), 100025);
+  assert.equal(popDrawPrice(pop, 'binance'), 100085);
+  // A Coinbase order on the Coinbase chart and a Binance spot order on the Binance chart: exact.
+  const coinbase = { venue: 'coinbase', market: 'spot', price: 99990, before: 100000, sources: { coinbase: 100000, binance: 100060 } };
+  assert.equal(popDrawPrice(coinbase, 'coinbase'), 99990);
+  assert.equal(popDrawPrice(coinbase, 'binance'), 100050);
+  const binance = { venue: 'binance', market: 'spot', price: 100070, before: 100060, sources: { coinbase: 100000, binance: 100060 } };
+  assert.equal(popDrawPrice(binance, 'binance'), 100070);
+  assert.equal(popDrawPrice(binance, 'coinbase'), 100010);
+  // A source's price unknown, or a pop from before slice 10c: its own price.
+  assert.equal(popDrawPrice({ ...pop, sources: { coinbase: null, binance: 100060 } }, 'coinbase'), 100045);
+  assert.equal(popDrawPrice({ price: 5, side: 'buy' }, 'binance'), 5);
+  assert.equal(popDrawPrice({ ...pop, before: null }, 'coinbase'), 100045);
+  assert.equal(popDrawPrice(pop, 'kraken'), 100045); // not a chart source
+});
+
+test('the card and the chip name the exchange', () => {
+  assert.equal(popCard(order({ venue: 'binance', market: 'spot' }), { now: NOW }).note, 'Market buy on Binance');
+  assert.equal(popCard(order({ venue: 'bybit', market: 'perp', side: 'sell' }), { now: NOW }).note, 'Market sell on Bybit perpetuals');
+  assert.equal(popCard(order({ venue: 'hyperliquid', market: 'perp' }), { now: NOW }).note, 'Market buy on Hyperliquid perpetuals');
+  assert.equal(popCard(order({ venue: 'okx', market: 'spot', side: 'sell' }), { now: NOW }).note, 'Market sell on OKX');
+  assert.equal(popCard(order({ venue: 'kraken', market: 'spot' }), { now: NOW }).note, 'Market buy on Kraken');
+  // The price lines stay the order's own, on its own exchange.
+  assert.equal(popCard(order({ venue: 'binance', market: 'spot', drawPrice: 1 }), { now: NOW }).price, '$97,412.33');
+  assert.equal(popChip(order({ venue: 'bybit', market: 'perp', usd: 1200000 })), 'Buy $1.2M · Bybit');
+  assert.equal(popChip(order({ side: 'sell', usd: 250000 })), 'Sell $250K · Coinbase');
+});
+
+test('the coordinator hands on trades of every exchange', () => {
+  const { watch, shown } = pops();
+  watch.push(venueTrade({ venue: 'hyperliquid', market: 'perp', usd: 500000, taker: '9 x' }));
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].venue, 'hyperliquid');
+  assert.equal(watch.logs()['BTC-USD'][0].venue, 'hyperliquid');
+});
+
+test("the last trade price of an exchange's market, for the debug handle", () => {
+  const { watch } = pops();
+  assert.equal(watch.lastPrice('BTC-USD', 'okx', 'perp'), null);
+  watch.push(venueTrade({ venue: 'okx', market: 'perp', usd: 10, price: 100030, taker: '1' }));
+  assert.equal(watch.lastPrice('BTC-USD', 'okx', 'perp'), 100030);
+  assert.equal(watch.lastPrice('BTC-USD', 'okx', 'spot'), null);
+});
+
+test("a drawn price is held inside its own bar's low to high, so a bubble never floats off its candle", () => {
+  const candle = { time: 100, open: 50, high: 58, low: 45, close: 49 };
+  assert.equal(priceInBar(50, candle), 50);
+  assert.equal(priceInBar(60, candle), 58);
+  assert.equal(priceInBar(40, candle), 45);
+  assert.equal(priceInBar(50, null), 50); // no bar: as it is
+  assert.equal(priceInBar(50, { time: 1, high: Number.NaN, low: 45 }), 50);
+  assert.equal(priceInBar(Number.NaN, candle), Number.NaN);
 });

@@ -2,7 +2,8 @@
 // solo-mode persistence, the saved chart choice, the options store and panel, the price in the
 // browser tab, the rows' trend lines (rebuilt when their window changes), the big-move pulse and
 // its sound, the stats column's feeds, the chart's overlays (high/low marks, averages, whale
-// pops) and its newest bar's place, the alerts (check, banner, chime, notification), the coin list
+// pops, with the big exchanges' trade sockets open while whale pops are on) and its newest bar's
+// place, the alerts (check, banner, chime, notification), the coin list
 // picked on the page (read once at start; a change saves and reloads) and what a coin Coinbase does
 // not list shows, the holdings (each row's line and the total), the compare view (one chart
 // controller per coin drawing into one compare chart) and its saved state, auto-rotate and its
@@ -38,7 +39,8 @@ import { createSparklineView, trendWindow } from './sparkline.js';
 import { createStatsPainter } from './stats.js';
 import { createTabView } from './tab-view.js';
 import { createView } from './view.js';
-import { createWhalePops } from './whales.js';
+import { createWhaleVenues } from './venue-feed.js';
+import { createWhalePops, popDrawPrice } from './whales.js';
 import { createTransitions } from './transitions.js';
 import { stepZoom } from './zoom.js';
 
@@ -202,8 +204,32 @@ function showOverlays() {
   const { coin, controller, view: chartView } = chart;
   guardMarks(() => chartView.setHighLow(currentOptions.highLow));
   guardAverages(() => controller.setAverages(currentOptions.averages));
-  guardWhales(() => chartView.setPops(whales.pops(coin.id), currentOptions.whaleMinUsd));
+  showChartPops();
   guardAlerts(() => chartView.setAlerts(alerts.forCoin(coin.id)));
+}
+
+// The solo coin's whale pops on its chart, each with the price it is drawn at on the chart's
+// source now (whales.js popDrawPrice: an order from another exchange is shifted by the gap between
+// the markets); the card still says its own prices. Again whenever the pops or the source change.
+function showChartPops() {
+  if (chart === null) return;
+  guardWhales(() => {
+    const { source } = chart.controller.snapshot();
+    const list = whales.pops(chart.coin.id).map((pop) => ({ ...pop, drawPrice: popDrawPrice(pop, source) }));
+    chart.view.setPops(list, currentOptions.whaleMinUsd);
+  });
+}
+
+// A big order sweeping the book reports every one of its fills (hundreds, on a perpetual), so the
+// chart gets its pops at most once a frame. A frame does not run in a hidden tab; the next one after
+// it shows again draws them.
+let chartPopsFrame = null;
+function showChartPopsSoon() {
+  if (chartPopsFrame !== null) return;
+  chartPopsFrame = requestAnimationFrame(() => {
+    chartPopsFrame = null;
+    showChartPops();
+  });
 }
 
 // A zoom chip, key or wheel step: 'in', 'out' or 'reset'. The saved choice holds the level, and a
@@ -228,8 +254,10 @@ function changeChart(kind, value) {
   if (kind === 'source' && value === 'binance' && !canUseBinance(chart.coin)) return;
   if (kind === 'mode') chart.controller.setMode(value);
   else if (kind === 'interval') chart.controller.setInterval(value);
-  else if (kind === 'source') chart.controller.setSource(value);
-  else return;
+  else if (kind === 'source') {
+    chart.controller.setSource(value);
+    showChartPops(); // the bubbles go to their place on the new source at once
+  } else return;
   chartPrefs = { ...chartPrefs, [kind]: value };
   writePrefs(storage, chartPrefs);
   renderChartControls();
@@ -359,8 +387,12 @@ guardHoldings(() => holdingsPainter.paintAll());
 // The chart's overlays (Chart section of the options). The high/low marks (option highLow) and the
 // averages (option averages, EMA 9 and 21, with their legend by the chart label) are drawn on the
 // solo chart only. Whale pops (option whalePops, size whaleMinUsd) come from every Coinbase trade of
-// every coin, also while the chart shows Binance: whales.js adds up each order's fills, a pop shows
-// as a chip on its row and, for the solo coin, as a circle on the chart, and ticks when sound is on.
+// every coin and, while they are on (and only then), from the public trade streams of Binance,
+// Bybit, OKX, Hyperliquid and Kraken for every coin on the wall (venue-feed.js; a coin an exchange
+// does not list is left out there quietly, and one exchange down costs only itself): whales.js adds
+// up each order's fills, a pop shows as a chip on its row and, for the solo coin, as a circle on the
+// chart at its moment's candle, and ticks when sound is on. The coin list only changes by a reload,
+// so the streams follow it from the start.
 const guardMarks = guard('the high/low marks');
 const guardAverages = guard('the averages');
 const guardWhales = guard('whale pops');
@@ -369,10 +401,21 @@ const whales = createWhalePops({
   show: (pop) => {
     view.renderWhale(pop.coin, pop);
     if (chart === null || chart.coin.id !== pop.coin) return;
-    chart.view.setPops(whales.pops(pop.coin), currentOptions.whaleMinUsd);
+    showChartPopsSoon();
   },
   play: (name) => sound.play(name),
 });
+// The sockets are made and the lookups fetched on the first start; the network fetch is the real one
+// (networkFetch below, read only when a lookup runs).
+const whaleVenues = createWhaleVenues({
+  coins: COINS,
+  fetchImpl: (url, init) => networkFetch(url, init),
+  onTrade: (trade) => guardWhales(() => whales.push(trade)),
+});
+
+function followWhaleVenues(on) {
+  guardWhales(() => (on ? whaleVenues.start() : whaleVenues.stop()));
+}
 guardAverages(() => view.renderAveragesLegend(currentOptions.averages));
 
 // The newest bar's place on the solo chart (option newestBar, Chart section): the controller draws
@@ -393,8 +436,9 @@ optionsStore.subscribe((options, key) => {
   }
   if (key === 'whalePops' || key === 'whaleMinUsd') {
     guardWhales(() => whales.optionsChanged(options, key));
+    if (key === 'whalePops') followWhaleVenues(options.whalePops);
     if (!options.whalePops) for (const coin of COINS) guardWhales(() => view.renderWhale(coin.id, null));
-    if (chart !== null) guardWhales(() => chart.view.setPops(whales.pops(chart.coin.id), options.whaleMinUsd));
+    showChartPops();
   }
 });
 
@@ -1016,7 +1060,9 @@ requestWakeLock();
 // unless a Binance socket is connecting or open), cryptoWall.rowLines for the trend lines ({} while off),
 // cryptoWall.options for the current options, cryptoWall.pulse(id, 'up' | 'down') to run a big
 // move's pulse (and its sound, when on) without waiting for the market, cryptoWall.whales for each
-// coin's whale pops, cryptoWall.whale(id, usd, 'buy' | 'sell', { fills, taker }) to make one,
+// coin's whale pops (each with its venue and market), cryptoWall.whale(id, usd, 'buy' | 'sell',
+// { fills, taker, venue, market }) to make one, cryptoWall.whaleSockets for each exchange socket's
+// { state, trades, streams },
 // cryptoWall.alerts for
 // the alerts, and cryptoWall.crossAlerts(id, price) to run a tick of that price for that coin through
 // the alerts (check, banner, pulse, chime, notification) without waiting for the market,
@@ -1064,16 +1110,21 @@ window.cryptoWall = {
   get whales() {
     return whales.logs();
   },
-  // An order of `usd` dollars at the coin's price on screen and this moment, down the same path as
-  // real Coinbase trades: one trade, or `fills` trades of one taker, each a step of 0.001% further
-  // (up for a buy, down for a sell), the way a big order sweeps the book. A `taker` name makes the
+  get whaleSockets() {
+    return whaleVenues.snapshot();
+  },
+  // An order of `usd` dollars at this moment, down the same path as real trades: one trade, or
+  // `fills` trades of one taker, each a step of 0.001% further (up for a buy, down for a sell), the
+  // way a big order sweeps the book. On Coinbase by default; `venue` ('binance', 'bybit', 'okx',
+  // 'hyperliquid', 'kraken') and `market` ('spot' or 'perp') make it another exchange's, at that
+  // market's last price (the coin's price on screen until one is known). A `taker` name makes the
   // trades that taker's, so a later call with the same name grows the same order. Returns whether it
   // popped or grew a pop: false while whale pops are off, before the coin's first price, for a bad
-  // coin, amount, side or fill count, or under the smallest pop size.
-  whale(id, usd, side, { fills = 1, taker = null } = {}) {
+  // coin, amount, side, exchange or fill count, or under the smallest pop size.
+  whale(id, usd, side, { fills = 1, taker = null, venue = 'coinbase', market = 'spot' } = {}) {
     let popped = false;
     guardWhales(() => {
-      const price = prices[id];
+      const price = whales.lastPrice(id, venue, market) ?? prices[id];
       if (!currentOptions.whalePops || !COINS.some((coin) => coin.id === id)) return;
       if (!(price > 0) || !(usd > 0) || (side !== 'buy' && side !== 'sell')) return;
       if (!Number.isInteger(fills) || fills < 1 || fills > 100) return;
@@ -1083,7 +1134,7 @@ window.cryptoWall = {
       const time = Date.now();
       for (let fill = 0; fill < fills; fill += 1) {
         const at = price * (1 + step * fill);
-        const trade = { kind: 'trade', id, price: at, time, size: usd / fills / at, side, taker: name };
+        const trade = { kind: 'trade', id, venue, market, price: at, time, size: usd / fills / at, side, taker: name };
         popped = whales.push(trade) !== null || popped;
       }
     });
@@ -1137,6 +1188,7 @@ window.cryptoWall = {
 // The feed starts first, so nothing the chart or the stats column do at startup can hold up the
 // big price.
 feed.start();
+followWhaleVenues(currentOptions.whalePops);
 if (compare.on) showCompareState();
 else showSolo(solo);
 guardStats(() => stats.start());

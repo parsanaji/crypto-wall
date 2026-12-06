@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ALERT_EDGE_PX, ALERT_TAG_GAP_PX } from '../src/alerts.js';
 import { TREND_COLORS, createChartView } from '../src/chart-view.js';
+import { gridWhitespace } from '../src/time-grid.js';
 import { formatClock, formatPrice, formatUsdShort } from '../src/format.js';
 import { hoverMask } from '../src/hover.js';
-import { CARET_INSET, MARK_GAP } from '../src/marks.js';
+import { BEAD_CLEARANCE, CARET_INSET, MARK_GAP } from '../src/marks.js';
 import { POP_LIFT, POP_SETTLE_MS, placePopCard, popCard, popDiameter, settledDiameter } from '../src/whales.js';
 import { createFakeClock } from './helpers/fakes.js';
 
@@ -107,6 +108,7 @@ function fakeLib() {
       series: [],
       removed: [],
       fits: 0,
+      ranges: [], // every timeScale().setVisibleLogicalRange, in order
       gone: false,
       handlers: new Set(),
       pane: { width: 1042, height: 592 },
@@ -176,6 +178,9 @@ function fakeLib() {
       timeScale: () => ({
         fitContent() {
           chart.fits += 1;
+        },
+        setVisibleLogicalRange(range) {
+          chart.ranges.push({ ...range });
         },
         applyOptions(next) {
           chart.timeScaleApplied.push(next);
@@ -296,21 +301,28 @@ test('the price fills most of the pane height, the same on both charts', () => {
   assert.deepEqual(grid.options.rightPriceScale.scaleMargins, shownChart.options.rightPriceScale.scaleMargins);
 });
 
+// Bars from `from` to `to`, one a second (close 11 at time 100), and the space each chart keeps.
+const run = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => bar(from + i, 1, 1, 1, from + i - 89));
+const spaceOf = (chart) => chart.timeScaleApplied.map((options) => options.rightOffset);
+
+// The grid chart: under the shown chart, outside the hover mask, so hovering dims only the series.
+// It draws the vertical grid lines and the time labels (slice 10a), over a time scale that holds
+// whitespace times around the bars (time-grid.js), lined up with the shown chart's to the pixel.
+const gridOf = (lib) => lib.charts[1];
+
 test('clock times on the time axis are local; dates are left to the library', () => {
-  const { chart } = setup();
-  const label = chart.options.timeScale.tickMarkFormatter;
+  const { lib } = setup();
+  const label = gridOf(lib).options.timeScale.tickMarkFormatter;
   const time = Date.UTC(2026, 9, 14, 17, 45, 30) / 1000;
   assert.equal(label(time, 4), formatClock(time * 1000)); // TimeWithSeconds
   assert.equal(label(time, 3), formatClock(time * 1000).slice(0, 5)); // Time
   for (const dateType of [0, 1, 2]) assert.equal(label(time, dateType), null); // Year, Month, DayOfMonth
 });
 
-// The grid chart: under the shown chart, outside the hover mask, so hovering dims only the series.
-const gridOf = (lib) => lib.charts[1];
-
-test('the grid chart sits first in the div and draws the grid with no labels or credit', () => {
+test('the grid chart sits first in the div and draws the grid and the time labels, no price labels or credit', () => {
   const { lib, canvas } = setup();
   const grid = gridOf(lib);
+  const shownChart = lib.charts[0];
   const layer = canvas.children[0];
   assert.equal(layer.className, 'chart-grid');
   assert.equal(grid.element, layer);
@@ -318,12 +330,21 @@ test('the grid chart sits first in the div and draws the grid with no labels or 
   assert.equal(options.autoSize, true);
   assert.equal(options.grid.vertLines.color, 'rgba(255,255,255,0.06)');
   assert.equal(options.grid.horzLines.color, 'rgba(255,255,255,0.06)');
-  assert.equal(options.layout.textColor, 'transparent');
+  assert.equal(options.layout.textColor, '#8E949E'); // the time labels, as the shown chart's text
+  assert.equal(options.rightPriceScale.textColor, 'transparent'); // its price labels are the shown chart's
   assert.equal(options.layout.attributionLogo, false);
-  // Same scales as the shown chart, so its grid lines land on the shown chart's ticks.
-  assert.deepEqual(options.timeScale, lib.charts[0].options.timeScale);
-  assert.deepEqual(options.rightPriceScale, lib.charts[0].options.rightPriceScale);
-  assert.equal(options.layout.fontFamily, lib.charts[0].options.layout.fontFamily);
+  // Same scales as the shown chart, so its grid lines land on the shown chart's prices and bars.
+  const { textColor, ...priceScale } = options.rightPriceScale;
+  assert.deepEqual(priceScale, shownChart.options.rightPriceScale);
+  // No bold labels: the library bolds the heaviest marks in view, so a heavier one entering at an
+  // edge would restyle every label in the plot at once.
+  assert.equal(options.timeScale.allowBoldLabels, false);
+  const { tickMarkFormatter, allowBoldLabels, ...timeScale } = options.timeScale;
+  const { tickMarkFormatter: shownLabel, ...shownTimeScale } = shownChart.options.timeScale;
+  assert.deepEqual(timeScale, shownTimeScale);
+  assert.equal(options.layout.fontFamily, shownChart.options.layout.fontFamily);
+  // The shown chart writes no time label of its own: the grid chart's show through.
+  for (const type of [0, 1, 2, 3, 4]) assert.equal(shownLabel(Date.UTC(2026, 9, 14, 17, 45) / 1000, type), '');
 });
 
 test('the grid chart mirrors the bars and the mode with a series that paints nothing', () => {
@@ -338,10 +359,11 @@ test('the grid chart mirrors the bars and the mode with a series that paints not
   assert.equal(line.options.priceLineVisible, false);
   assert.equal(line.options.lineWidth, 2);
   assert.deepEqual(line.data, lib.charts[0].series.at(-1).data);
-  assert.equal(grid.fits, 2);
+  assert.equal(grid.fits, 0); // its view is set from the shown chart's, never fitted
+  assert.equal(grid.ranges.length, 1); // for setBars: before it there was nothing to line up
 
-  view.updateLast(bar(102, 12, 14, 11, 13));
-  assert.deepEqual(line.updates, [{ time: 102, value: 13 }]);
+  view.updateLast(bar(101, 12, 14, 11, 13));
+  assert.deepEqual(line.updates, [{ time: 101, value: 13 }]);
 
   view.setMode('candles');
   assert.deepEqual(grid.removed, [line]);
@@ -351,6 +373,92 @@ test('the grid chart mirrors the bars and the mode with a series that paints not
   assert.equal(candles.options.borderVisible, false);
   assert.equal(candles.options.lastValueVisible, false);
   assert.deepEqual(candles.data, lib.charts[0].series.at(-1).data); // high and low too: same price range
+});
+
+// The grid chart's times: whitespace (a time, no value) in a series of its own, made with the chart
+// and kept through mode swaps, so its time scale reaches past both ends of the plot.
+const timesOf = (grid) => grid.series[0];
+const whitespace = (drawn, rightOffset, width) => {
+  const { before, after } = gridWhitespace(drawn, { rightOffset, plotWidth: width });
+  return { lead: before.length, data: [...before, ...after].map((time) => ({ time })) };
+};
+
+test('the grid chart holds whitespace times before and after the bars, in a series that paints nothing', () => {
+  const { lib, view } = setup();
+  const grid = gridOf(lib);
+  const times = timesOf(grid);
+  assert.equal(times.type, 'Line');
+  assert.equal(times.options.color, 'transparent');
+  assert.equal(times.options.lastValueVisible, false);
+  assert.equal(times.options.priceLineVisible, false);
+  view.setMode('candles');
+  const drawn = run(100, 159);
+  view.setBars(drawn);
+  const expected = whitespace(drawn, 0, grid.pane.width);
+  assert.deepEqual(times.data, expected.data);
+  assert.ok(expected.lead > 0);
+  // Its view is the shown chart's fitted one (bars 0 to 59 of 60), moved by the times before the bars.
+  assert.deepEqual(grid.ranges.at(-1), { from: expected.lead, to: expected.lead + 59 });
+  view.setMode('line');
+  assert.equal(grid.removed.includes(times), false);
+  assert.equal(timesOf(grid), times);
+});
+
+test('with empty plot after the newest bar the times run through it, and the view keeps the space', () => {
+  const { lib, view } = setup();
+  const grid = gridOf(lib);
+  view.setMode('line');
+  view.setRightOffset(60);
+  const drawn = run(100, 159);
+  view.setBars(drawn);
+  const expected = whitespace(drawn, 60, grid.pane.width);
+  assert.deepEqual(timesOf(grid).data, expected.data);
+  assert.deepEqual(grid.ranges.at(-1), { from: expected.lead, to: expected.lead + 59 + 60 });
+  // The shown chart keeps its own fit and space; the grid chart gets no space of its own to keep.
+  assert.deepEqual(spaceOf(lib.charts[0]), [60]);
+  assert.deepEqual(spaceOf(grid), []);
+});
+
+test('a new bar slides the times with the bars: the same view, one bar later', () => {
+  const { lib, view } = setup();
+  const grid = gridOf(lib);
+  view.setMode('candles');
+  view.setRightOffset(30.5);
+  view.setBars(run(100, 159));
+  const range = grid.ranges.at(-1);
+  const before = timesOf(grid).data;
+  view.setBars(run(101, 160));
+  assert.deepEqual(grid.ranges.at(-1), range);
+  assert.deepEqual(
+    timesOf(grid).data,
+    before.map((point) => ({ time: point.time + 1 })),
+  );
+});
+
+test('under two bars the grid chart holds no times, and its view is the bars\' alone', () => {
+  const { lib, view } = setup();
+  const grid = gridOf(lib);
+  view.setMode('line');
+  view.setBars(run(100, 100));
+  assert.deepEqual(timesOf(grid).data, []);
+  assert.deepEqual(grid.ranges.at(-1), { from: 0, to: 0 });
+  view.setBars([]);
+  assert.deepEqual(timesOf(grid).data, []);
+});
+
+test('a newest bar appended by updateLast fits both charts again, so they still share one scale', () => {
+  const { lib, view, chart } = setup();
+  const grid = gridOf(lib);
+  view.setMode('line');
+  view.setBars(run(100, 109));
+  const [fits, ranges] = [chart.fits, grid.ranges.length];
+  view.updateLast(bar(109, 1, 1, 1, 30)); // the same bar: nothing moves
+  assert.deepEqual([chart.fits, grid.ranges.length], [fits, ranges]);
+  view.updateLast(bar(110, 1, 1, 1, 31));
+  assert.deepEqual([chart.fits, grid.ranges.length], [fits + 1, ranges + 1]);
+  const expected = whitespace(run(100, 110), 0, grid.pane.width);
+  assert.deepEqual(timesOf(grid).data, expected.data);
+  assert.deepEqual(grid.ranges.at(-1), { from: expected.lead, to: expected.lead + 10 });
 });
 
 test('the grid chart holds its price axis at the shown chart\'s width', () => {
@@ -376,20 +484,26 @@ test('destroy removes the grid chart and stops the width sync', () => {
 });
 
 // A window resize or a phone turned: the library keeps the bar spacing, so each chart fits its bars
-// to the new width again at once instead of waiting for the next bar.
+// to the new width again at once instead of waiting for the next bar; the grid chart takes the times
+// its new bar spacing needs and lines its view up again.
 test('a new size fits each chart\'s bars again, the shown chart and the grid chart each on its own event', () => {
   const { lib, view, chart } = setup();
   const grid = gridOf(lib);
   assert.equal(grid.sizeHandlers.size, 1);
   view.setMode('line');
-  view.setBars(BARS);
-  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  const drawn = run(100, 219);
+  view.setBars(drawn);
+  const [shownFits, gridRanges] = [chart.fits, grid.ranges.length];
   for (const handler of chart.sizeHandlers) handler();
   assert.equal(chart.fits, shownFits + 1);
-  assert.equal(grid.fits, gridFits);
+  assert.equal(grid.ranges.length, gridRanges);
+  grid.pane = { width: 300, height: 400 }; // narrower bars: marks further apart, a longer margin
   for (const handler of grid.sizeHandlers) handler();
-  assert.equal(grid.fits, gridFits + 1);
+  assert.equal(grid.ranges.length, gridRanges + 1);
   assert.equal(chart.fits, shownFits + 1);
+  const expected = whitespace(drawn, 0, 300);
+  assert.deepEqual(timesOf(grid).data, expected.data);
+  assert.deepEqual(grid.ranges.at(-1), { from: expected.lead, to: expected.lead + 119 });
 });
 
 test('a new size refits nothing while the chart has no bars or no series', () => {
@@ -397,9 +511,9 @@ test('a new size refits nothing while the chart has no bars or no series', () =>
   const grid = gridOf(lib);
   for (const handler of [...chart.sizeHandlers, ...grid.sizeHandlers]) handler();
   view.setMode('line'); // a series, still no bars
-  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  const [shownFits, gridRanges] = [chart.fits, grid.ranges.length];
   for (const handler of [...chart.sizeHandlers, ...grid.sizeHandlers]) handler();
-  assert.deepEqual([chart.fits, grid.fits], [shownFits, gridFits]);
+  assert.deepEqual([chart.fits, grid.ranges.length], [shownFits, gridRanges]);
 });
 
 test('after destroy a size event refits nothing, and both charts are unsubscribed', () => {
@@ -410,9 +524,9 @@ test('after destroy a size event refits nothing, and both charts are unsubscribe
   const handlers = [...chart.sizeHandlers, ...grid.sizeHandlers];
   view.destroy();
   assert.equal(grid.sizeHandlers.size, 0);
-  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  const [shownFits, gridRanges] = [chart.fits, grid.ranges.length];
   for (const handler of handlers) handler(); // a late event already queued
-  assert.deepEqual([chart.fits, grid.fits], [shownFits, gridFits]);
+  assert.deepEqual([chart.fits, grid.ranges.length], [shownFits, gridRanges]);
 });
 
 test('line mode draws each close in the trend color and fits the bars to the width', () => {
@@ -1064,7 +1178,10 @@ function markOf(canvas, kind) {
     x: property('x'),
     y: property('y'),
     caret: property('caret'),
+    push: property('push'),
+    lead: property('lead'),
     below: node.classList.contains('is-below'),
+    led: node.classList.contains('is-led'),
   };
 }
 
@@ -1096,7 +1213,10 @@ test('on, two tags sit after the library\'s element and under the hover readout,
     x: '0px', // centred on x 15, shifted in to the pane's left edge
     y: `${430 - MARK_GAP - 20}px`, // above the point
     caret: '15px', // still pointing at x 15
+    push: '0px', // no settled bead in its way
+    lead: `${MARK_GAP}px`,
     below: false,
+    led: false,
   });
   const low = markOf(canvas, 'low');
   assert.equal(low.text, formatPrice(46));
@@ -1246,7 +1366,7 @@ test('averages are two 1 px lines, amber and violet, with no label, no price lin
   }
   assert.deepEqual(fast.data, LINES.fast);
   assert.deepEqual(slow.data, LINES.slow);
-  assert.equal(liveSeries(gridOf(lib)).length, 1); // the grid chart never gets them
+  assert.equal(liveSeries(gridOf(lib)).length, 2); // the grid chart never gets them: its times and bars only
 });
 
 test('null takes the averages away; they come back when sent again', () => {
@@ -1446,7 +1566,9 @@ test('8 s after the pop\'s own time it settles; a pop already older than that st
 
 test('a pop before the first drawn bar, or priced outside the pane, is not shown until it fits again', () => {
   const { view, canvas } = popSetup();
-  view.setPops([pop('early', { time: 99500 }), pop('high', { price: 200 })], MIN);
+  // Its own candle (101 s) is far above the pane, so the pop is too, even held inside that candle.
+  view.setBars([WALK[0], bar(101, 200, 210, 200, 205), ...WALK.slice(2)]);
+  view.setPops([pop('early', { time: 99500 }), pop('high', { price: 205 })], MIN);
   assert.ok(popOf(canvas, 'early').state.includes('is-off'));
   assert.ok(popOf(canvas, 'high').state.includes('is-off'));
   const node = popOf(canvas, 'early').node;
@@ -1760,6 +1882,91 @@ test('destroy with a hovered bubble takes the card with the canvas', () => {
   send(chart, over(15, 500)); // unsubscribed: nothing happens
 });
 
+// ---- The high/low tags and the settled beads (slice 10b). On WALK's line the low is bar 2 (x 25,
+// close 46, y 540) and the high bar 1 (x 15, close 57, y 430). A pop of ten times the minimum
+// settles to a 14 px bead (radius 7). --mark-y is the tag's place with no bead in its way,
+// --mark-push how far it stepped out past the beads (styles.css eases that step), --mark-lead the
+// gap it had before the step (the hairline spans it plus the step).
+const BIG = 10 * MIN;
+const onLow = (key, more = {}) => pop(key, { side: 'sell', usd: BIG, price: 46, time: 102500, ...more });
+const onHigh = (key, more = {}) => pop(key, { side: 'buy', usd: BIG, price: 57, time: 101500, ...more });
+
+function marksSetup() {
+  const context = popSetup();
+  context.view.setHighLow(true);
+  return context;
+}
+
+test('a fresh bubble on the low leaves its tag in place; once it settles the tag steps down past the bead', () => {
+  const { view, canvas, clock } = marksSetup();
+  view.setPops([onLow('s')], MIN);
+  assert.ok(popOf(canvas, 's').state.includes('is-new'));
+  const fresh = markOf(canvas, 'low');
+  assert.equal(fresh.y, `${540 + MARK_GAP}px`);
+  assert.equal(fresh.push, '0px'); // a fresh bubble never pushes: the tag shows over it
+  clock.advance(8500); // 102.5 s + 8 s
+  assert.ok(popOf(canvas, 's').state.includes('is-settled'));
+  const settled = markOf(canvas, 'low');
+  assert.equal(settled.y, `${540 + MARK_GAP}px`); // its place with nothing in the way stays
+  assert.equal(settled.push, `${540 + 7 + BEAD_CLEARANCE - (540 + MARK_GAP)}px`); // just past the bead
+  assert.equal(settled.lead, `${MARK_GAP}px`);
+  assert.equal(settled.caret, markOf(canvas, 'low').caret); // still at the bar
+  assert.equal(settled.below, true);
+  assert.equal(settled.led, false); // 10 px from its point: no hairline yet
+});
+
+test("a settled buy on the high steps the high's tag up past it", () => {
+  const { view, canvas, clock } = marksSetup();
+  view.setPops([onHigh('b')], MIN);
+  clock.advance(8000); // 101.5 s + 8 s
+  const high = markOf(canvas, 'high');
+  assert.equal(high.y, `${430 - MARK_GAP - 20}px`);
+  assert.equal(high.push, `${430 - MARK_GAP - 20 - (430 - 7 - BEAD_CLEARANCE - 20)}px`);
+  assert.equal(high.below, false);
+  assert.equal(markOf(canvas, 'low').push, '0px'); // the other tag is not touched
+});
+
+test("settled beads stacked under the low's tag: it steps past both, and past 10 px a hairline joins it to its point", () => {
+  const { view, canvas, clock } = marksSetup();
+  // The second bead lies 10 px under the first, at its bar's own low (45, y 550: a bead is held
+  // inside its bar, so one asked for lower sits there), in the way once the tag has stepped once.
+  view.setPops([onLow('s1'), onLow('s2', { time: 102600, price: 44.8 })], MIN);
+  clock.advance(8600); // both settled
+  const low = markOf(canvas, 'low');
+  const top = 550 + 7 + BEAD_CLEARANCE;
+  assert.equal(low.push, `${top - (540 + MARK_GAP)}px`);
+  assert.equal(low.lead, `${MARK_GAP}px`);
+  assert.equal(low.led, true);
+});
+
+test('the step goes when the bead goes, or when its bar leaves the view', () => {
+  const { view, canvas, clock } = marksSetup();
+  view.setPops([onLow('s')], MIN);
+  clock.advance(8500);
+  assert.notEqual(markOf(canvas, 'low').push, '0px');
+  view.setPops([], MIN);
+  assert.equal(markOf(canvas, 'low').push, '0px');
+  assert.equal(markOf(canvas, 'low').led, false);
+  view.setPops([onLow('s')], MIN); // already settled now
+  assert.notEqual(markOf(canvas, 'low').push, '0px');
+  // Bars from 103 s on: the bead's bar (102 s) has left the view; the low is now bar 1 (y 550).
+  view.setBars([bar(103, 46, 50, 46, 49), bar(104, 49, 50, 44, 45)]);
+  assert.ok(popOf(canvas, 's').state.includes('is-off'));
+  assert.equal(markOf(canvas, 'low').y, `${550 + MARK_GAP}px`);
+  assert.equal(markOf(canvas, 'low').push, '0px');
+});
+
+test('a chart that did not change writes nothing new to the tags, beads or not', () => {
+  const { view, canvas, clock } = marksSetup();
+  view.setPops([onLow('s')], MIN);
+  clock.advance(8500);
+  const { node } = markOf(canvas, 'low');
+  const writes = node.writes.length;
+  view.updateLast(WALK[3]); // the same newest bar again
+  view.setPops([onLow('s')], MIN);
+  assert.equal(node.writes.length, writes);
+});
+
 // ---- Alerts: a dashed line and a tag per level, DOM over the chart. In the fake, y = 1000 - 10 *
 // price, so price 50 is at y 500 in the 1042 x 592 pane; tags are 60 x 20.
 const alert = (id, price) => ({ id, coin: 'SOL-USD', price });
@@ -1830,7 +2037,7 @@ test('an alert is a dashed line across the plot at its level and a tag at the ri
   assert.deepEqual(canvas.children.slice(-2).map((child) => child.className), ['chart-hover-dot', 'chart-hover-tag']);
   // DOM only: no series and no price line, so neither chart's price range can move.
   assert.equal(liveSeries(chart).length, 1);
-  assert.equal(liveSeries(gridOf(lib)).length, 1);
+  assert.equal(liveSeries(gridOf(lib)).length, 2); // its times and its bars
 });
 
 test('a level above or below the view pins its tag to that edge with an arrow, and draws no line', () => {
@@ -2085,19 +2292,21 @@ test('after destroy setAlerts does nothing', () => {
 // scale.
 const offsetsOf = (chart) => chart.timeScaleApplied.map((options) => options.rightOffset);
 
-test('setRightOffset gives both charts the space and fits each again at once', () => {
+test('setRightOffset gives the shown chart the space, lines the grid chart up with it, each at once', () => {
   const { lib, view, chart } = setup();
   const grid = gridOf(lib);
   view.setMode('line');
   view.setBars(BARS);
-  const [shownFits, gridFits] = [chart.fits, grid.fits];
+  const [shownFits, gridRanges] = [chart.fits, grid.ranges.length];
   view.setRightOffset(150);
   assert.deepEqual(offsetsOf(chart), [150]);
-  assert.deepEqual(offsetsOf(grid), [150]);
-  assert.deepEqual([chart.fits, grid.fits], [shownFits + 1, gridFits + 1]);
+  assert.deepEqual(offsetsOf(grid), []); // its view is set whole, from the shown chart's
+  assert.deepEqual([chart.fits, grid.ranges.length], [shownFits + 1, gridRanges + 1]);
+  const lead = gridWhitespace(BARS, { rightOffset: 150, plotWidth: grid.pane.width }).before.length;
+  assert.deepEqual(grid.ranges.at(-1), { from: lead, to: lead + 1 + 150 });
   // Bars drawn later fit with the space the library keeps: it is not sent again.
   view.setBars([...BARS, bar(102, 12, 14, 11, 13)]);
-  assert.deepEqual([chart.fits, grid.fits], [shownFits + 2, gridFits + 2]);
+  assert.deepEqual([chart.fits, grid.ranges.length], [shownFits + 2, gridRanges + 2]);
   assert.deepEqual(offsetsOf(chart), [150]);
 });
 
@@ -2105,11 +2314,13 @@ test('the space asked for before any bars is set, and the first bars fit with it
   const { lib, view, chart } = setup();
   view.setRightOffset(60);
   assert.deepEqual(offsetsOf(chart), [60]);
-  assert.deepEqual(offsetsOf(gridOf(lib)), [60]);
+  assert.deepEqual(gridOf(lib).ranges, []); // nothing to line up yet
   assert.equal(chart.fits, 0); // nothing to fit yet
   view.setMode('candles');
   view.setBars(BARS);
   assert.equal(chart.fits, 2);
+  const lead = gridWhitespace(BARS, { rightOffset: 60, plotWidth: gridOf(lib).pane.width }).before.length;
+  assert.deepEqual(gridOf(lib).ranges.at(-1), { from: lead, to: lead + 1 + 60 });
 });
 
 test('the same space again changes nothing; a bad one is none', () => {
@@ -2138,7 +2349,11 @@ test('the space stays through a mode swap and a new size, which only fit again',
   for (const handler of grid.sizeHandlers) handler();
   assert.equal(chart.fits, fits + 2);
   assert.deepEqual(offsetsOf(chart), [30]);
-  assert.deepEqual(offsetsOf(grid), [30]);
+  const lead = gridWhitespace(BARS, { rightOffset: 30, plotWidth: grid.pane.width }).before.length;
+  assert.deepEqual(grid.ranges.slice(-2), [
+    { from: lead, to: lead + 1 + 30 },
+    { from: lead, to: lead + 1 + 30 },
+  ]);
 });
 
 test('a new space places the overlays and the hover readout again', () => {
@@ -2179,4 +2394,41 @@ test('after destroy setRightOffset does nothing', () => {
   view.destroy();
   view.setRightOffset(40);
   assert.deepEqual(offsetsOf(chart), []);
+});
+
+// ---- Slice 10c: the price a bubble is drawn at on this chart's source, and the live edge.
+test('a pop is drawn at its drawPrice when it has one (another exchange shifted onto this source); the card keeps its own prices', () => {
+  const { view, canvas, chart, frame, clock } = popSetup();
+  view.setPops([fullPop('a', { venue: 'bybit', market: 'perp', price: 50, drawPrice: 53 })], MIN);
+  assert.equal(popOf(canvas, 'a').y, '470px'); // 1000 - 53 * 10
+  send(chart, over(18, 473));
+  frame();
+  const card = cardOf(canvas);
+  const text = popCard(fullPop('a', { venue: 'bybit', market: 'perp', price: 50 }), { now: clock.now() });
+  assert.equal(card.texts.price, text.price);
+  assert.equal(card.texts.note, text.note);
+  assert.match(text.note, /Bybit perpetuals/);
+  // A new drawPrice for the same pop (the chart's source changed) moves it at once.
+  view.setPops([fullPop('a', { venue: 'bybit', market: 'perp', price: 50, drawPrice: 56 })], MIN);
+  assert.equal(popOf(canvas, 'a').y, '440px');
+  // No drawPrice, or a broken one: its own price.
+  view.setPops([fullPop('a', { price: 50, drawPrice: Number.NaN })], MIN);
+  assert.equal(popOf(canvas, 'a').y, '500px');
+});
+
+test('a pop whose second has no bar yet waits off the chart, then sits on its own bar, never an earlier one', () => {
+  const { view, canvas } = popSetup();
+  view.setPops([pop('edge', { time: 104200 })], MIN); // WALK's newest bar is 103 s to 104 s
+  assert.ok(popOf(canvas, 'edge').state.includes('is-off'));
+  view.setBars([...WALK, bar(104, 49, 50, 48, 50)]);
+  assert.equal(popOf(canvas, 'edge').state.includes('is-off'), false);
+  assert.equal(popOf(canvas, 'edge').x, '45px'); // bar 4
+});
+
+test("a bubble is held inside its own candle's low to high", () => {
+  const { view, canvas } = popSetup(); // bar 1 (101 s) runs from 50 to 58
+  view.setPops([pop('above', { drawPrice: 60 }), pop('below', { price: 47 }), pop('in', { drawPrice: 55 })], MIN);
+  assert.equal(popOf(canvas, 'above').y, '420px'); // 58
+  assert.equal(popOf(canvas, 'below').y, '500px'); // 50
+  assert.equal(popOf(canvas, 'in').y, '450px');
 });

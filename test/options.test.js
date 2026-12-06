@@ -61,7 +61,7 @@ test('the first visit gets the defaults the owner picked', () => {
 
 test('every option has its list of allowed values, and the choice lists are exported', () => {
   assert.deepEqual(BIG_MOVE_PERCENTS, [0.25, 0.5, 1]);
-  assert.deepEqual(WHALE_MIN_USD, [25000, 50000, 100000, 250000, 500000, 1000000]);
+  assert.deepEqual(WHALE_MIN_USD, [25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000]);
   assert.deepEqual(ROTATE_SECONDS, [15, 30, 60, 120]);
   assert.deepEqual(TREND_LINE_WINDOWS, ['off', '1h', '4h', '24h', '7d', '30d']);
   assert.equal(OPTION_VALUES.trendLine, TREND_LINE_WINDOWS);

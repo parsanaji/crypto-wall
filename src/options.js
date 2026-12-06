@@ -8,7 +8,7 @@ export const OPTIONS_KEY = 'crypto-wall.options';
 
 const BOOLEAN = Object.freeze([false, true]);
 export const BIG_MOVE_PERCENTS = Object.freeze([0.25, 0.5, 1]);
-export const WHALE_MIN_USD = Object.freeze([25000, 50000, 100000, 250000, 500000, 1000000]);
+export const WHALE_MIN_USD = Object.freeze([25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000]);
 export const ROTATE_SECONDS = Object.freeze([15, 30, 60, 120]);
 // The stacked rows' trend line: off, or the time it shows (sparkline.js says what each draws).
 export const TREND_LINE_WINDOWS = Object.freeze(['off', '1h', '4h', '24h', '7d', '30d']);

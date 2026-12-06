@@ -1,22 +1,32 @@
-// Whale pops (feature pack 6; slice 9b): big orders on Coinbase. createWhaleTracker adds up the
-// fills one order makes (they share the taker's order id, since one big order sweeps many prices)
-// and reports a pop once the order's dollars reach the chosen minimum, then reports it again,
-// updated, as more of its fills arrive; each pop carries the order's facts (dollars, coin amount,
+// Whale pops (feature pack 6; slice 9b; slice 10c): big orders on Coinbase and on the big
+// exchanges (venues.js: Binance, Bybit, OKX, Hyperliquid, Kraken). createWhaleTracker adds up the
+// fills one order makes (on Coinbase they share the taker's order id; elsewhere the parser's
+// `taker` ties them: the same exchange, market, side and order time) and reports a pop once the
+// order's dollars reach the chosen minimum, then reports it again, updated, as more of its fills
+// arrive; each pop carries its exchange and market and the order's facts (dollars, coin amount,
 // fills, average, lowest and highest fill, first and newest time); it keeps each coin's newest pops
-// for the session (the trade Coinbase replays on every connect is left out, so an old order never
-// pops twice). createWhalePops follows the options and decides what a pop does (show it, tick). The
-// rest is the arithmetic of a pop on the chart: its size fresh and settled, the bar it belongs to,
-// the side its amount goes, which amounts in one bar stay shown, which bubble the pointer is on,
-// where the hover card goes and what it says, whether a hovered bubble reaches the chart's hover
-// price tag. Pure: no DOM, no clock of its own; times come with
-// the trades, and the coordinator's clock is injected.
-import { formatCoinAmount, formatPrice, formatUsdWhole, formatWhen } from './format.js';
+// for the session (a trade an exchange replays on connect is left out, so an old order never pops
+// twice). It also keeps the last trade price of every exchange market of every coin, so each order
+// notes its own market's price just before it and the chart sources' (Coinbase, Binance spot)
+// then: popDrawPrice says where it falls on either source's chart, since markets differ by a few
+// dollars and a bubble belongs on the candle of its moment. createWhalePops follows the options and
+// decides what a pop does (show it, tick). The rest is the arithmetic of a pop on the chart: its
+// size fresh and settled, the bar it belongs to, the side its amount goes, which amounts in one bar
+// stay shown, which bubble the pointer is on, where the hover card goes and what it and the row's
+// chip say, whether a hovered bubble reaches the chart's hover price tag. Pure: no DOM, no clock of
+// its own; times come with the trades, and the coordinator's clock is injected.
+import { formatCoinAmount, formatPrice, formatUsdShort, formatUsdWhole, formatWhen } from './format.js';
+import { VENUE_NAMES, venueName, venueText } from './venues.js';
 
-// The orders remembered while their fills add up. Fills of one order arrive together, so a couple
-// of hundred recent takers is plenty, and memory stays bounded however long the wall runs.
-export const WHALE_TAKERS = 200;
+// The orders remembered while their fills add up. Fills of one order arrive together, so the
+// orders of about the last second of all six exchanges is plenty (every trade of theirs starts
+// one), and memory stays bounded however long the wall runs.
+export const WHALE_TAKERS = 1000;
 // Pops kept per coin, so a coin shown alone later still shows the session's recent ones.
-export const WHALE_POPS_KEPT = 40;
+export const WHALE_POPS_KEPT = 150;
+// The chart sources whose price each order notes (chart-controller.js's sources).
+const CHART_SOURCES = ['coinbase', 'binance'];
+const MARKETS = new Set(['spot', 'perp']);
 // A pop's label fades and its circle shrinks to a dot this long after the pop's own time.
 export const POP_SETTLE_MS = 8000;
 // Circle diameters: the minimum size, ten times it (and more), and the bead a settled pop becomes,
@@ -54,16 +64,22 @@ function usable(trade) {
     isPositive(trade.price) &&
     isPositive(trade.size) &&
     isTime(trade.time) &&
-    SIDES.has(trade.side)
+    SIDES.has(trade.side) &&
+    (trade.venue === undefined || Object.hasOwn(VENUE_NAMES, trade.venue)) &&
+    (trade.market === undefined || MARKETS.has(trade.market))
   );
 }
 
-// A pop as handed out: `price` and `time` are the newest fill's (where the pop is drawn); `amount`
-// is the coins traded, `average` the dollars per coin, `low` and `high` the lowest and highest fill
-// price, `firstTime` the first fill's time.
-const copy = ({ key, coin, side, usd, price, time, amount, fills, low, high, firstTime }) => ({
+// A pop as handed out: `venue` and `market` say where it traded; `price` and `time` are the
+// newest fill's; `amount` is the coins traded, `average` the dollars per coin, `low` and `high` the
+// lowest and highest fill price, `firstTime` the first fill's time; `before` is its market's last
+// price before its first fill (that fill's own price when none was known) and `sources` the chart
+// sources' last prices then ({ coinbase, binance }, null when not known), for popDrawPrice.
+const copy = ({ key, coin, venue, market, side, usd, price, time, amount, fills, low, high, firstTime, before, sources }) => ({
   key,
   coin,
+  venue,
+  market,
   side,
   usd,
   price,
@@ -74,6 +90,8 @@ const copy = ({ key, coin, side, usd, price, time, amount, fills, low, high, fir
   low,
   high,
   firstTime,
+  before,
+  sources: { ...sources },
 });
 
 export function createWhaleTracker({ minUsd = 100000 } = {}) {
@@ -85,6 +103,8 @@ export function createWhaleTracker({ minUsd = 100000 } = {}) {
   let takers = new Map();
   let logs = new Map(); // coin -> its pops, oldest first
   let alone = 0; // numbers the pops of trades that have no taker id
+  let last = new Map(); // `${coin} ${venue} ${market}` -> its last trade price
+  const lastPrice = (coin, venue, market) => last.get(`${coin} ${venue} ${market}`) ?? null;
 
   function remember(id, order) {
     takers.delete(id);
@@ -100,21 +120,34 @@ export function createWhaleTracker({ minUsd = 100000 } = {}) {
   }
 
   return {
-    // A Coinbase trade of any coin. Returns null, or a pop { key, coin, side, usd, price, time,
-    // amount, fills, average, low, high, firstTime, fresh }: fresh the first time an order reaches
-    // the minimum, not fresh (same key, new totals, the newest fill's price and time) for each later
-    // fill of it.
+    // A trade of any coin from any exchange (no venue: Coinbase spot). Returns null, or a pop
+    // { key, coin, venue, market, side, usd, price, time, amount, fills, average, low, high,
+    // firstTime, before, sources, fresh }: fresh the first time an order reaches the minimum, not
+    // fresh (same key, new totals, the newest fill's price and time) for each later fill of it.
     push(trade) {
       if (!usable(trade)) return null;
+      const venue = trade.venue ?? 'coinbase';
+      const market = trade.market ?? 'spot';
       const usd = trade.price * trade.size;
-      const id = typeof trade.taker === 'string' && trade.taker !== '' ? `${trade.id} ${trade.taker}` : null;
+      // Coinbase's keys stay as they were; another exchange's name its market and side, since its
+      // order id is only a time.
+      const place = venue === 'coinbase' && market === 'spot' ? '' : `${venue}:${market} `;
+      const taken = typeof trade.taker === 'string' && trade.taker !== '';
+      const id = !taken ? null : place === '' ? `${trade.id} ${trade.taker}` : `${place}${trade.id} ${trade.side} ${trade.taker}`;
       let order = id === null ? undefined : takers.get(id);
+      const priceKey = `${trade.id} ${venue} ${market}`;
       if (order === undefined) {
         alone += id === null ? 1 : 0;
-        const key = id === null ? `${trade.id} #${alone}` : id;
+        const key = id === null ? `${place}${trade.id} #${alone}` : id;
+        const sources = {};
+        for (const source of CHART_SOURCES) sources[source] = lastPrice(trade.id, source, 'spot');
         order = {
           key,
           coin: trade.id,
+          venue,
+          market,
+          before: last.get(priceKey) ?? trade.price,
+          sources,
           side: trade.side,
           usd: 0,
           amount: 0,
@@ -132,6 +165,7 @@ export function createWhaleTracker({ minUsd = 100000 } = {}) {
       order.high = Math.max(order.high, trade.price);
       order.price = trade.price;
       order.time = trade.time;
+      last.set(priceKey, trade.price);
       if (id !== null) remember(id, order);
       if (order.popped) return { ...copy(order), fresh: false };
       if (order.usd < minimum) return null;
@@ -143,6 +177,8 @@ export function createWhaleTracker({ minUsd = 100000 } = {}) {
     pops: (coin) => (logs.get(coin) ?? []).map(copy),
     // Every coin's pops, for the debug handle.
     all: () => Object.fromEntries([...logs].map(([coin, list]) => [coin, list.map(copy)])),
+    // A market's last trade price of a coin, or null.
+    lastPrice,
     // For trades from now on. A value that is not a positive number keeps the last good one.
     setMinUsd(value) {
       if (isPositive(value)) minimum = value;
@@ -150,6 +186,7 @@ export function createWhaleTracker({ minUsd = 100000 } = {}) {
     clear() {
       takers = new Map();
       logs = new Map();
+      last = new Map();
     },
     takers: () => takers.size,
   };
@@ -178,7 +215,7 @@ export function createWhalePops({ options, show, play, now = () => Date.now(), l
   }
 
   return {
-    // Every Coinbase trade, of every coin. Returns the pop it made or updated, or null.
+    // Every trade of every coin from every exchange. Returns the pop it made or updated, or null.
     push(trade) {
       if (!options().whalePops) return null;
       const pop = tracker.push(trade);
@@ -195,6 +232,7 @@ export function createWhalePops({ options, show, play, now = () => Date.now(), l
     },
     pops: (coin) => tracker.pops(coin),
     logs: () => tracker.all(),
+    lastPrice: (coin, venue, market) => tracker.lastPrice(coin, venue, market),
     // Call from the options store's subscribe.
     optionsChanged(next, key) {
       if (key === 'whaleMinUsd') tracker.setMinUsd(next.whaleMinUsd);
@@ -224,9 +262,12 @@ export function settledDiameter(usd, minUsd) {
 }
 
 // The drawn bar that holds a time in ms: the last bar whose time (seconds) * 1000 is at or before
-// it. -1 when it is before the first bar (its bar has left the view) or not a time.
-export function barIndexAtTime(bars, timeMs) {
+// it. -1 when it is before the first bar (its bar has left the view) or not a time, and, given the
+// bar size in seconds, when it is past the newest bar's end: its bar does not exist yet (the chart
+// source has not traded in it), and an earlier bar is never its place.
+export function barIndexAtTime(bars, timeMs, barSec = null) {
   if (!isTime(timeMs) || bars.length === 0 || bars[0].time * 1000 > timeMs) return -1;
+  if (isPositive(barSec) && (bars[bars.length - 1].time + barSec) * 1000 <= timeMs) return -1;
   let low = 0;
   let high = bars.length - 1;
   while (low < high) {
@@ -235,6 +276,15 @@ export function barIndexAtTime(bars, timeMs) {
     else high = middle - 1;
   }
   return low;
+}
+
+// The price a bubble is drawn at, held inside its own bar's low to high: an order from another
+// exchange, shifted onto this chart (popDrawPrice), can land a few dollars past the candle of its
+// second, since two markets never move by exactly the same amount within it; it belongs on that
+// candle. As it is without a bar with a low and a high, or for a price that is not a number.
+export function priceInBar(price, bar) {
+  if (!isTime(price) || bar === null || typeof bar !== 'object' || !isPositive(bar.low) || !isPositive(bar.high)) return price;
+  return Math.min(bar.high, Math.max(bar.low, price));
 }
 
 // The amount goes right of the circle, or left of it when it would run past the plot's right edge
@@ -345,6 +395,24 @@ export function popCard(pop, { symbol, now } = {}) {
     price: formatPrice(average),
     swept,
     time: formatWhen(isTime(pop.firstTime) ? pop.firstTime : pop.time, now),
-    note: sell ? 'Market sell on Coinbase' : 'Market buy on Coinbase',
+    note: `Market ${sell ? 'sell' : 'buy'} on ${venueText(pop.venue, pop.market)}`,
   };
+}
+
+// The row's chip for a pop: `Buy $1.2M · Bybit`.
+export function popChip(pop) {
+  return `${pop.side === 'sell' ? 'Sell' : 'Buy'} ${formatUsdShort(pop.usd)} · ${venueName(pop.venue)}`;
+}
+
+// Where a pop is drawn on a chart of `source` ('coinbase' or 'binance'): an order of that very
+// market at its own price; any other at that source's price at the order's moment plus the order's
+// own move (its newest fill's price minus its market's price just before it), since exchanges'
+// prices differ by a few dollars to tens of dollars and a perpetual differs from spot. Its own
+// price when the source's price then is not known. The card always shows the real prices.
+export function popDrawPrice(pop, source) {
+  const own = pop?.price;
+  if ((pop?.venue ?? 'coinbase') === source && (pop?.market ?? 'spot') === 'spot') return own;
+  const at = pop?.sources?.[source];
+  if (!CHART_SOURCES.includes(source) || !isPositive(at) || !isPositive(pop?.before) || !isPositive(own)) return own;
+  return at + (own - pop.before);
 }

@@ -42,7 +42,7 @@ test('a choice is one chip per allowed value, with its text, the chosen one pres
   );
   assert.deepEqual(
     choice.chips.map((chip) => chip.text),
-    ['$25K', '$50K', '$100K', '$250K', '$500K', '$1M'],
+    ['$25K', '$50K', '$100K', '$250K', '$500K', '$1M', '$2.5M', '$5M'],
   );
 });
 

@@ -23,7 +23,12 @@
 // so they can never widen the shown chart's price range away from the grid chart's. The averages
 // are two more series on the shown chart only, which never take part in its price range and never
 // hold a time the bars do not, so both charts keep the same scales; they paint under the price line
-// or the candles. Two pops in one bar show only the newest one's amount.
+// or the candles. Two pops in one bar show only the newest one's amount. A pop sits on the bar that
+// holds its time (none yet: it waits) and at its drawPrice, where its order falls on this chart's
+// source (slice 10c: orders from other exchanges are shifted by the gap between the markets); the
+// card always says the order's own prices. A high/low tag steps out past the settled whale beads in
+// its way (slice 10b; marks.js placeTag), so the marks are placed right after the pops, every time
+// the pops are (styles.css paints the tags above the bubbles).
 //
 // A whale pop under the pointer is hovered (slice 9b): the hit test runs here, from the pointer
 // position the crosshair events report (whales.js hoveredPop), so the bubbles never take the pointer
@@ -36,12 +41,23 @@
 // at once; the library would otherwise keep the bar spacing until the next bar.
 //
 // The newest bar's place (option newestBar, set by the controller through setRightOffset): the
-// library's own timeScale rightOffset, the same on both charts, leaves that many bar widths of empty
-// plot after the newest bar. fitContent fits the bars and that space to the width together, and the
-// library keeps the space when a bar is appended (shiftVisibleRangeOnNewBar), so the newest bar
-// stays at its place with no correction of ours, through new bars, a resize, a mode swap and every
-// redraw. The overlays and the hover readout need nothing of their own: right of the newest bar the
-// readout stays on it, and a double-click there still asks for that height's price.
+// library's own timeScale rightOffset on the shown chart leaves that many bar widths of empty plot
+// after the newest bar. fitContent fits the bars and that space to the width together, through new
+// bars, a resize, a mode swap and every redraw. The overlays and the hover readout need nothing of
+// their own: right of the newest bar the readout stays on it, and a double-click there still asks
+// for that height's price.
+//
+// The time grid (slice 10a): the vertical grid lines and the time labels run across the whole plot,
+// also through that empty part, with the times its bars will have, and none appears, vanishes or
+// jumps inside the plot; they slide with the bars and enter and leave at the plot's edges. The
+// library marks a time only where its time scale has a point and thins the marks from the left, so
+// the grid chart draws both the lines and the labels (the shown chart writes no time label) over a
+// time scale of its own: its hidden copy of the bars plus whitespace times (a time, no value) in a
+// series of its own, before the oldest bar and after the newest, as far as time-grid.js says the
+// marks in view need. Its view is set whole after every fit of the shown chart's (bars 0 to the
+// newest plus the space, moved by the times before the bars), so both lay every bar on the same
+// pixel; the shown chart's time scale, which the overlays and the hover readout count bars on,
+// holds the bars alone, as before.
 //
 // The div is is-blank while nothing is drawn, and while the controller says the history is loading
 // (setLoading) for a chart not drawn yet, so styles.css fades the first whole drawing in (and the
@@ -56,7 +72,8 @@
 import { placeAlertTags, roundAlertPrice } from './alerts.js';
 import { formatClock, formatPrice, formatUsdShort } from './format.js';
 import { barIndexAt, hoverMask, indexOfTime, pointOnLine, screenKey, segmentAround } from './hover.js';
-import { highLowMarks, placeTag } from './marks.js';
+import { MARK_LEAD_PX, highLowMarks, placeTag } from './marks.js';
+import { gridWhitespace } from './time-grid.js';
 import {
   POP_DOT_LIFT,
   POP_LIFT,
@@ -69,6 +86,7 @@ import {
   popDiameter,
   popMeetsBox,
   popLabelSide,
+  priceInBar,
   settledDiameter,
 } from './whales.js';
 
@@ -148,6 +166,25 @@ const HIDDEN_CANDLES = Object.freeze({
   lastValueVisible: false,
 });
 
+// The shown chart: the price labels and the credit, no grid and no time label (an empty one is
+// drawn as nothing), so the grid chart's labels under it show through its transparent time axis.
+function shownChartOptions(lib) {
+  const options = chartOptions(lib, { textColor: TEXT_DIM, gridColor: 'transparent', attributionLogo: true });
+  return { ...options, timeScale: { ...options.timeScale, tickMarkFormatter: () => '' } };
+}
+
+// The grid chart: the grid and the time labels, its price labels transparent (the shown chart's are
+// read), so its axes keep the shown chart's sizes. No bold labels: the library bolds the heaviest
+// marks in view, so a heavier mark entering or leaving at an edge would restyle every label at once.
+function gridChartOptions(lib) {
+  const options = chartOptions(lib, { textColor: TEXT_DIM, gridColor: GRID, attributionLogo: false });
+  return {
+    ...options,
+    rightPriceScale: { ...options.rightPriceScale, textColor: 'transparent' },
+    timeScale: { ...options.timeScale, allowBoldLabels: false },
+  };
+}
+
 // An average's line: thin, no axis label, no price line, no crosshair marker. It reports no
 // autoscale range, so the price range stays the bars' alone; the grid chart, which never draws the
 // averages, then keeps the same range and its grid lines stay on the axis labels.
@@ -204,9 +241,12 @@ export function createChartView(
   const gridLayer = doc.createElement('div');
   gridLayer.className = 'chart-grid';
   canvas.append(gridLayer);
-  // The shown chart keeps the library's license credit; the grid chart draws no labels and no line.
-  const chart = lib.createChart(canvas, chartOptions(lib, { textColor: TEXT_DIM, gridColor: 'transparent', attributionLogo: true }));
-  const gridChart = lib.createChart(gridLayer, chartOptions(lib, { textColor: 'transparent', gridColor: GRID, attributionLogo: false }));
+  // The shown chart keeps the library's license credit and the price labels; the grid chart draws the
+  // grid and the time labels, and no line. Its whitespace times sit in a series of their own, made
+  // here and kept for the chart's life (a mode swap replaces only the bars' copy).
+  const chart = lib.createChart(canvas, shownChartOptions(lib));
+  const gridChart = lib.createChart(gridLayer, gridChartOptions(lib));
+  const gridTimes = gridChart.addSeries(lib.LineSeries, { ...HIDDEN_LINE });
   let destroyed = false;
 
   // The grid chart has no live-price label, so its price axis can come out narrower; holding it at
@@ -217,11 +257,27 @@ export function createChartView(
     if (Number.isFinite(width) && width > 0) gridChart.applyOptions({ rightPriceScale: { minimumWidth: width } });
   }
 
+  // The grid chart's time scale and view (see the top of this file): the whitespace times around the
+  // bars for its width (time-grid.js), then its view, the shown chart's fitted one (bars 0 to the
+  // newest plus the space after it) moved by the times before the bars. The library applies both
+  // views at its next paint, from the same numbers, so the two charts lay out alike to the pixel.
+  function syncGrid() {
+    if (destroyed || gridSeries === null) return;
+    const { before, after } = gridWhitespace(bars, { rightOffset, plotWidth: gridChart.paneSize().width });
+    gridTimes.setData([...before, ...after].map((time) => ({ time })));
+    if (bars.length === 0) return;
+    const from = before.length;
+    gridChart.timeScale().setVisibleLogicalRange({ from, to: from + bars.length - 1 + rightOffset });
+  }
+
   // A new size keeps the library's bar spacing, so the bars would no longer fit the width (the oldest
   // slide out of view, or a gap opens on the right) until the next new bar: fit them again at once.
-  // Each chart hears its own size change; nothing to fit before the first bars.
+  // Each chart hears its own size change; nothing to fit before the first bars. The grid chart's
+  // bars are narrower or wider now, so it takes the times they need, too.
   function refit(target) {
-    if (!destroyed && series !== null && bars.length > 0) target.timeScale().fitContent();
+    if (destroyed || series === null || bars.length === 0) return;
+    if (target === gridChart) syncGrid();
+    else target.timeScale().fitContent();
   }
 
   // A new size moves every bar and price on screen: the grid follows, and so do the overlays and the
@@ -304,7 +360,7 @@ export function createChartView(
     series.setData(points);
     gridSeries.setData(points);
     chart.timeScale().fitContent();
-    gridChart.timeScale().fitContent();
+    syncGrid();
     syncScaleWidth();
   }
 
@@ -451,7 +507,11 @@ export function createChartView(
     entry.node.style.setProperty(name, value);
   }
 
-  // High/low marks: two price tags, measured only when their text changes.
+  // High/low marks: two price tags, measured only when their text changes. A tag steps out past the
+  // settled whale beads in its way (marks.js placeTag): --mark-y is its place with none in the way,
+  // --mark-push the step (styles.css eases it, so a bead settling onto the tag moves it once,
+  // smoothly), --mark-lead the gap before the step, and is-led draws the hairline from the caret to
+  // the point once the gap passes MARK_LEAD_PX. Fresh bubbles never push: the tag shows over them.
   function makeMark(kind) {
     const node = doc.createElement('div');
     node.className = `chart-mark chart-mark-${kind}`;
@@ -460,7 +520,16 @@ export function createChartView(
     return { node, styles: new Map(), text: null, width: 0, height: 0 };
   }
 
-  function placeMark(tag, mark, side, pane) {
+  // The settled beads in view, as placed by placePops.
+  function settledBeads() {
+    const beads = [];
+    for (const entry of pops.values()) {
+      if (entry.at !== null && entry.at.settled) beads.push({ x: entry.at.x, y: entry.at.y, radius: entry.at.radius });
+    }
+    return beads;
+  }
+
+  function placeMark(tag, mark, side, pane, beads) {
     if (mark === null) {
       tag.node.hidden = true;
       return;
@@ -484,23 +553,30 @@ export function createChartView(
       paneWidth: pane.width,
       paneHeight: pane.height,
       side,
+      beads,
     });
     if (at === null) {
       tag.node.hidden = true;
       return;
     }
+    const below = at.side === 'below';
     writeStyle(tag, '--mark-x', px(at.left));
-    writeStyle(tag, '--mark-y', px(at.top));
+    writeStyle(tag, '--mark-y', px(below ? at.top - at.push : at.top + at.push));
+    writeStyle(tag, '--mark-push', px(at.push));
+    writeStyle(tag, '--mark-lead', px(Math.max(0, at.lead - at.push)));
     writeStyle(tag, '--mark-caret', px(at.caret));
-    tag.node.classList.toggle('is-below', at.side === 'below');
+    tag.node.classList.toggle('is-below', below);
+    tag.node.classList.toggle('is-led', at.lead > MARK_LEAD_PX);
   }
 
+  // Placed after the pops (placePops ends here), since the tags step clear of the settled beads.
   function placeMarks() {
     if (!highLow || marks === null) return;
     const found = series === null ? null : highLowMarks(bars, mode);
     const pane = chart.paneSize();
-    placeMark(marks.high, found === null ? null : found.high, 'above', pane);
-    placeMark(marks.low, found === null ? null : found.low, 'below', pane);
+    const beads = settledBeads();
+    placeMark(marks.high, found === null ? null : found.high, 'above', pane, beads);
+    placeMark(marks.low, found === null ? null : found.low, 'below', pane, beads);
   }
 
   // Whale pops: one element per pop key, a circle and its amount. It pops in once, when made (CSS,
@@ -563,21 +639,26 @@ export function createChartView(
     entry.node.remove();
   }
 
-  // Each pop at the bar that holds its time and at its price. One whose bar has left the view, or
-  // whose price is outside the pane, is hidden (not removed, so it comes back as it was). Each shown
-  // one's centre and drawn radius are kept for the hover, which is worked out again here: a bubble
-  // can move under a still pointer.
+  // Each pop at the bar that holds its time and at its price on this chart (drawPrice, which main.js
+  // works out for the chart's source with whales.js popDrawPrice; its own price without one), held
+  // inside that bar's low to high (priceInBar), so it never floats off its candle. One
+  // whose bar has left the view, whose second has no bar yet (the bars are evenly spaced, so the
+  // first two give their size), or whose price is outside the pane, is hidden (not removed, so it
+  // comes back as it was). Each shown one's centre and drawn radius are kept for the hover, which
+  // is worked out again here: a bubble can move under a still pointer.
   function placePops() {
     if (destroyed) return;
     const pane = series === null ? null : chart.paneSize();
     const timeScale = chart.timeScale();
+    const barSec = bars.length > 1 ? bars[1].time - bars[0].time : null;
     const placed = []; // the shown pops, for the one-amount-per-bar rule
     for (const entry of pops.values()) {
       entry.at = null;
       if (pane === null) continue;
-      const index = barIndexAtTime(bars, entry.pop.time);
+      const index = barIndexAtTime(bars, entry.pop.time, barSec);
       const x = index === -1 ? null : timeScale.logicalToCoordinate(index);
-      const y = series.priceToCoordinate(entry.pop.price);
+      const drawn = isPositive(entry.pop.drawPrice) ? entry.pop.drawPrice : entry.pop.price;
+      const y = series.priceToCoordinate(priceInBar(drawn, index === -1 ? null : bars[index]));
       const inside =
         Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x <= pane.width && y >= 0 && y <= pane.height;
       entry.node.classList.toggle('is-off', !inside);
@@ -599,6 +680,9 @@ export function createChartView(
     const hidden = hiddenPopLabels(placed);
     for (const entry of pops.values()) entry.node.classList.toggle('is-label-hidden', hidden.has(entry.pop.key));
     updatePopHover();
+    // The high/low tags step clear of the settled beads, so they follow every placement of the pops
+    // (a bead settling, coming or going, as well as every redraw).
+    placeMarks();
   }
 
   // The whale card: one element for the chart, a glass card with the side and the exact dollars on
@@ -820,8 +904,7 @@ export function createChartView(
 
   function placeOverlays() {
     if (destroyed) return;
-    placeMarks();
-    placePops();
+    placePops(); // and the marks after them
     placeAlerts();
   }
 
@@ -903,11 +986,18 @@ export function createChartView(
       if (destroyed) return;
       const newest = bars[bars.length - 1];
       if (newest !== undefined && bar.time < newest.time) return;
-      if (newest !== undefined && bar.time === newest.time) bars[bars.length - 1] = { ...bar };
-      else bars.push({ ...bar });
+      const appended = newest === undefined || bar.time > newest.time;
+      if (appended) bars.push({ ...bar });
+      else bars[bars.length - 1] = { ...bar };
       if (series !== null) {
         series.update(toPoint(bar));
         gridSeries.update(toPoint(bar));
+      }
+      // An appended bar (the controller sends new bars through setBars; this is for any other
+      // caller): both charts fit again, so they keep one scale and the grid's times move along.
+      if (appended && series !== null) {
+        chart.timeScale().fitContent();
+        syncGrid();
       }
       syncBlank();
       schedulePlace();
@@ -924,16 +1014,15 @@ export function createChartView(
       canvas.style.setProperty('--hover-color', TREND_COLORS[trend]);
     },
 
-    // The empty plot after the newest bar, in bar widths (0, the right edge, unless asked). Both charts
-    // keep it until the next change, and every fit uses it; a change fits the drawn bars again at
-    // once. A bad value is 0.
+    // The empty plot after the newest bar, in bar widths (0, the right edge, unless asked). The shown
+    // chart keeps it until the next change, and every fit uses it; the grid chart's view and times are
+    // set from it. A change fits the drawn bars again at once. A bad value is 0.
     setRightOffset(next) {
       if (destroyed) return;
       const wanted = typeof next === 'number' && Number.isFinite(next) && next > 0 ? next : 0;
       if (wanted === rightOffset) return;
       rightOffset = wanted;
       chart.timeScale().applyOptions({ rightOffset });
-      gridChart.timeScale().applyOptions({ rightOffset });
       refit(chart);
       refit(gridChart);
       placeOverlays();

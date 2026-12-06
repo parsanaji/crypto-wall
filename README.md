@@ -8,7 +8,9 @@ chart.
 
 Prices come from the public Coinbase Exchange WebSocket (no account or API key). Every trade
 updates the price, and a heartbeat every second proves the feed is alive. If nothing arrives for
-5 seconds the prices dim, a "Reconnecting" line appears, and the page reconnects by itself.
+5 seconds the prices dim, a "Reconnecting" line appears, and the page reconnects by itself. While
+whale pops are on, the page also listens to the public trade streams of Binance, Bybit, OKX,
+Hyperliquid and Kraken (no account or key either), only to spot their big orders.
 
 ## Run it locally
 
@@ -87,8 +89,9 @@ change is instant.
 - Under the 24h change, when they are on in the options: `24H $43,900.12 ├──●──┤ $52,100.00`, the
   24-hour low and high with a dot where the price is between them; and `60S Buy 62% ███░░ 38% Sell`,
   the share of the last minute's traded dollars that came from buyers and from sellers.
-- `Buy $1.2M` in green or `Sell $1.2M` in red by a coin's name for 6 seconds, when whale pops are
-  on: someone just bought or sold at least the chosen size of that coin on Coinbase in one order.
+- `Buy $1.2M · Bybit` in green or `Sell $1.2M · Coinbase` in red by a coin's name for 6 seconds,
+  when whale pops are on: someone just bought or sold at least the chosen size of that coin in one
+  order, on the exchange named.
 - `HOLD 0.5 BTC · $22,131.24` under the 24h change, and a small pill `Holdings $31,204.11 · ▼
   −$4,210.33 today` at the bottom right, left of the buttons (by the live dot with one coin shown): the amounts you
   entered and what they are worth. See Holdings.
@@ -110,23 +113,35 @@ change is instant.
 - Two small grey tags with a price (high/low marks, on by default): the highest and the lowest price
   in view, each pointing at its bar. With candles they mark the highest high and the lowest low;
   with the line, the highest and lowest close. They follow the zoom, and they move when the newest
-  bar makes a new high or low.
+  bar makes a new high or low. No whale bubble ever covers their price: they show over the bubbles,
+  and when a settled bead sits where a tag would go (a sell that swept down to the low, a buy that
+  swept up to the high), the tag glides a few pixels further out, past the bead, still pointing at
+  its bar; a tag pushed more than 10 px from its point gets a thin line to it.
 - An amber and a violet thin line (averages, when on): the exponential moving averages of the
   closes over the last 9 bars (`EMA 9`, amber) and the last 21 bars (`EMA 21`, violet), named by
   the label above the chart. They are worked out from 200 more bars than are shown, so they are
   settled at the left edge too. They are drawn under the price line or the candles and never change
   the chart's price range.
-- Green and red glass bubbles (whale pops, when on): one big order on Coinbase, at its time and
-  price. Green means the taker bought (someone bought at the asking price); red means the taker sold
-  (someone sold at the bid). One order that fills at several prices is added up into one pop, which
+- Green and red glass bubbles (whale pops, when on): one big order on Coinbase, Binance, Bybit
+  (spot or perpetuals), OKX (spot or perpetuals), Hyperliquid (perpetuals) or Kraken, on the candle
+  of its second and at the price it traded. Exchanges' prices differ by a few dollars to a few tens
+  of dollars (a perpetual differs from spot too), so an order from another exchange than the one
+  the chart shows is drawn where it falls on this chart: the chart's own price at that moment plus
+  the order's own move on its exchange, held inside that candle's low to high, since two markets
+  never move by exactly the same amount within a second. Switching the chart between Coinbase and
+  Binance moves the bubbles to their place at once. A bubble whose second has no candle yet (the
+  chart's exchange has not traded in it) waits until that candle is drawn. Green means the taker
+  bought (someone bought at the asking price); red means the taker sold (someone sold at the bid).
+  One order that fills at several prices is added up into one pop, which
   grows while its fills arrive. Each is a small glass bead floating over the chart, clear enough in
   the middle to show the line or the candles under it. It is 18 px at the smallest pop size and up
   to 64 px at ten times it, with the amount beside it (`$1.2M`). After 8 seconds the amount fades
   and the bubble shrinks to a small bead, 8 px at the smallest size and up to 14 px at ten times it,
-  that stays until its bar leaves the chart. Two or more pops in the same bar show only the newest
-  one's amount; the others are bubbles alone. Pops always come from Coinbase's trades, also while
-  the chart shows Binance. The last 40 pops of each coin are kept while the page is open, so a coin
-  shown alone later shows its recent ones.
+  that stays until its bar leaves the chart. The bead is a glass lens, clear in the middle: it sits
+  on the price the order swept to, often the tip of a candle's wick, and the tip shows through it. Two or more pops in the same bar show only the newest
+  one's amount; the others are bubbles alone. Pops come from every exchange whatever the chart
+  shows. The last 150 pops of each coin are kept while the page is open, so a coin shown alone
+  later shows its recent ones.
 - Point at a bubble (on it, or within about 14 px of a small one) and it lifts, and a glass card
   beside it says exactly what the order was:
 
@@ -138,6 +153,10 @@ change is instant.
   Time         14:02:11
   Market buy on Coinbase
   ```
+
+  The last line names the exchange and the market: `Market sell on Bybit perpetuals`, `Market buy
+  on Binance`. The prices on the card are always the order's own, on its own exchange, even where
+  the bubble is drawn shifted onto the chart's exchange.
 
   The amount has more decimals for a coin priced high (BTC) and fewer for one priced in cents. One
   fill reads `Price` and has no `Swept` line; several fills at one price read `3 fills · one price`.
@@ -170,8 +189,13 @@ change is instant.
   the axis are local; dates mark UTC days, when the exchanges' daily candles start.
 - With Newest candle (in the options) at `Middle` or `⅔`, the newest bar sits in the middle of the
   plot or at two thirds of its width instead of at the right edge, so a candle can be watched as it
-  forms. The plot right of it stays empty: the price axis, the live price on it and the horizontal
-  grid lines stay where they are, and the time axis ends at the newest bar. Candles keep the width
+  forms. The plot right of it has no bars yet: the price axis, the live price on it and the
+  horizontal grid lines stay where they are, and the vertical grid lines and the times on the time
+  axis run on through it, with the times its bars will have. So the grid is one even grid across the
+  whole plot, at every place of the newest candle: its lines and times slide left with the bars,
+  come in at the right edge and go at the left, and none appears or goes in the middle. All the
+  times are in the same plain type, so none turns bold or plain as another comes or goes. Candles
+  keep the width
   they have at the right edge, so fewer bars show (half, or two thirds) and the readout between the
   zoom chips says that shorter time (`2.5h` instead of `5h` on 1m). The marks, averages, pops, alerts
   and the hover readout follow the bars shown; right of the newest bar the hover readout stays on
@@ -257,12 +281,18 @@ Chart (the chart shown with one coin):
 - Averages (EMA 9, 21) (off by default, key `A`): the 9-bar and 21-bar exponential moving averages
   of the closes, as a thin amber and a thin violet line, with a legend by the chart label.
 - Whale pops (off by default, key `W`): a glass bubble on the chart, and a `Buy` or `Sell` chip by
-  the coin's name in the stacked view, whenever one Coinbase order of at least the smallest pop size
-  trades. Smallest pop: `$25K`, `$50K`, `$100K` (default), `$250K`, `$500K` or `$1M`. With Sound
+  the coin's name in the stacked view, whenever one order of at least the smallest pop size trades on
+  Coinbase, Binance, Bybit, OKX, Hyperliquid or Kraken. Smallest pop: `$25K`, `$50K`, `$100K`
+  (default), `$250K`, `$500K`, `$1M`, `$2.5M` or `$5M`. Coinbase names the order behind each
+  fill; the others do not, so there one order is the fills of one market, one side and one
+  matching-engine moment (on Hyperliquid, also one buyer or seller), and a dollar of USDT counts as
+  a dollar. Their sockets are open only while whale pops are on; a coin an exchange does not list
+  is simply left out there, and an exchange that is down reconnects by itself without a word on
+  screen. With Sound
   on, a new pop also plays one soft tick, at most one a second. Turning whale pops off forgets the
   pops seen so far. With Reduce Motion set in the system, a pop appears without popping in, becomes
   its small bead without shrinking, and a hovered one brightens without growing while its card
-  fades in without rising.
+  fades in without rising; a high/low tag stepping past a bead jumps instead of gliding.
 
 Alerts: the Chime switch, the list of alerts and the row to add one; see Alerts below.
 
@@ -370,8 +400,12 @@ Type how much of each coin you hold, and the wall shows what it is worth.
   waiting for a big order. `cryptoWall.whale('BTC-USD', 2500000, 'sell', { fills: 14 })` splits it
   into 14 fills of one order, each 0.001% further down (up for a buy), as a big order sweeps the
   book; `{ taker: 'x' }` makes the fills order `x`'s, so a later call with the same name grows that
-  pop. It works only while Whale pops is on and for at least the smallest pop size, and returns
-  whether it popped or grew a pop. `cryptoWall.alerts` lists the alerts, and
+  pop. `{ venue: 'bybit', market: 'perp' }` makes it another exchange's order (`binance`, `bybit`,
+  `okx`, `hyperliquid`, `kraken`; `spot` or `perp`), at that market's last price. Each pop in
+  `cryptoWall.whales` says its `venue` and `market`, and `cryptoWall.whaleSockets` says each
+  exchange socket's state, the trades it has seen and the coins it follows. It works only while
+  Whale pops is on and for at least the smallest pop size, and returns whether it popped or grew a
+  pop. `cryptoWall.alerts` lists the alerts, and
   `cryptoWall.crossAlerts('SOL-USD', 56.4)` runs one tick at that price for that coin down the same
   path as a real one (check, banner, pulse, chime, notification) and returns the alerts it fired.
   Like a real tick it becomes the coin's last price, and a coin's first price fires nothing, so
@@ -399,6 +433,8 @@ Type how much of each coin you hold, and the wall shows what it is worth.
 | `src/backoff.js` | Reconnect delays |
 | `src/feed.js` | Connect, subscribe, watchdog, reconnect; carries on without a coin Coinbase does not list |
 | `src/binance-feed.js` | The Binance trade socket for the chart's Binance view |
+| `src/venues.js` | The only file that knows the whale exchanges' formats (Binance, Bybit, OKX, Hyperliquid, Kraken): addresses, symbols, subscribe messages, trades, which fills are one order, the OKX and Hyperliquid lookups |
+| `src/venue-feed.js` | The whale exchanges' trade sockets: connect, subscribe, heartbeat, watchdog, reconnect, the lookups, only while whale pops are on |
 | `src/pacing.js` | At most 4 repaints per second, tint flip limit |
 | `src/intervals.js` | The chart sizes |
 | `src/bars.js` | Folds trades into bars |
@@ -406,7 +442,8 @@ Type how much of each coin you hold, and the wall shows what it is worth.
 | `src/chart-prefs.js` | The saved chart choice |
 | `src/zoom.js` | The chart's zoom levels, the newest bar's place (the bars drawn and the empty space after them), the span label and the wheel steps |
 | `src/chart-controller.js` | One chart: history, live bars, redraws (the bars the zoom and the newest bar's place show), refill, dimming, the Binance socket |
-| `src/chart-view.js` | The only file that uses Lightweight Charts; also draws the marks, averages, pops (with the hover and its card) and alert lines, and keeps the empty plot after the newest bar |
+| `src/chart-view.js` | The only file that uses Lightweight Charts; also draws the marks, averages, pops (with the hover and its card) and alert lines, keeps the empty plot after the newest bar, and runs the grid and the times through it |
+| `src/time-grid.js` | The times the grid chart holds beyond the bars, so the grid lines and the time labels cover the whole plot and never pop in or out inside it |
 | `src/sparkline.js` | The rows' trend line: each span's bars, the line, the fill under it and its direction |
 | `src/row-lines.js` | The trend lines: one per coin for the span that is on, rebuilt when it changes |
 | `src/options.js` | The saved options: defaults, allowed values, a store to read, change and watch them |
@@ -419,9 +456,9 @@ Type how much of each coin you hold, and the wall shows what it is worth.
 | `src/stats.js` | The stats lines under the 24h change (day range, pressure): their text and when they paint |
 | `src/holdings.js` | Holdings: the saved amounts, reading a typed amount, the row's line, the total and its text |
 | `src/holdings-panel.js` | The options' Holdings fields |
-| `src/marks.js` | The high/low marks: the highest and lowest bar in view, where a price tag goes |
+| `src/marks.js` | The high/low marks: the highest and lowest bar in view, where a price tag goes (clear of settled whale beads) |
 | `src/averages.js` | The averages overlay: EMA 9 and 21 of the closes, as the chart's point lists |
-| `src/whales.js` | Whale pops: adds up each order's fills and facts, keeps each coin's pops, a pop's size and place, one amount per bar, the hovered bubble, the card's place and text |
+| `src/whales.js` | Whale pops: adds up each order's fills and facts on any exchange, keeps each coin's pops, each market's last price, a pop's size, bar and drawn price on either chart source, one amount per bar, the hovered bubble, the card's place and text, the row's chip |
 | `src/alerts.js` | The saved alerts, the check that fires them, the price field's reading, where a chart tag goes |
 | `src/alerts-panel.js` | The options' Alerts list and add row |
 | `src/banner.js` | The alert banners at the top: at most three, 10 seconds each, a click to dismiss (the options stay open); plain notices for 3 seconds |
@@ -441,6 +478,7 @@ Type how much of each coin you hold, and the wall shows what it is worth.
 - The big price comes only from Coinbase. Binance's main API is blocked from US networks; the
   chart's Binance view uses its market-data domains (`data-stream.binance.vision`,
   `data-api.binance.vision`), which are not, and never feeds the big price. Kraken's public feed is
-  too slow. Coins Coinbase does not list need a second feed module with the same shape as `feed.js`.
+  too slow. Whale pops leave out Binance's futures: their stream (`fstream.binance.com`) opens from
+  US networks but sends nothing. Coins Coinbase does not list need a second feed module with the same shape as `feed.js`.
 - The double-click launcher, `start.command`, is for macOS only. On any other system run `npm start`
   in this folder (see Run it).
